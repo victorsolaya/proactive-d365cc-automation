@@ -16,7 +16,11 @@ import type { ReactNode } from "react"
 import { Badge } from "@/components/ui/badge"
 import { cn } from "@/lib/utils"
 
-import type { AppStatus, CallEvent, DeliveryTimeline } from "../types"
+import type {
+  CallEvent,
+  DeliveryTimeline,
+  ProactiveDeliveriesPayload,
+} from "../types"
 import { Section } from "./section"
 import { SensitiveValue } from "./sensitive-value"
 import { StatusBadge } from "./status-badge"
@@ -65,13 +69,14 @@ const maxStoredTimelines = 50
 const minMarkerSpacing = 11
 
 export function DeliveryTimelineBoard({
-  status,
+  deliveries,
   revealSensitive,
 }: {
-  status: AppStatus | undefined
+  deliveries: ProactiveDeliveriesPayload | undefined
   revealSensitive: boolean
 }) {
-  const liveTimelines = status?.delivery_timelines ?? []
+  const liveTimelines = deliveries?.timelines ?? []
+  const deliveryError = deliveries?.error ?? null
   const [storedTimelines, setStoredTimelines] = React.useState<
     DeliveryTimeline[]
   >([])
@@ -122,8 +127,8 @@ export function DeliveryTimelineBoard({
       `%c[DeliveryTimeline] board snapshot · ${timelines.length} timelines (${visibleTimelines.length} visible)`,
       "color:#6366f1;font-weight:600"
     )
-    console.log("delivery_error:", status?.delivery_error ?? null)
-    console.log("live timelines from status:", liveTimelines.length)
+    console.log("delivery error:", deliveryError)
+    console.log("live timelines from deliveries query:", liveTimelines.length)
     console.log("stored (localStorage) timelines:", storedTimelines.length)
     console.table(
       timelines.map((timeline) => {
@@ -142,8 +147,8 @@ export function DeliveryTimelineBoard({
     )
     console.groupEnd()
   }, [
+    deliveryError,
     liveTimelines.length,
-    status?.delivery_error,
     storedTimelines.length,
     timelines,
     visibleTimelines.length,
@@ -153,20 +158,23 @@ export function DeliveryTimelineBoard({
     <Section
       title="Delivery Timeline"
       meta={
-        status?.delivery_error ? (
+        deliveryError ? (
           "Dataverse delivery query failed"
         ) : (
           <div className="flex items-center gap-3">
-            <GraphModeToggle mode={graphMode} onChange={handleGraphModeChange} />
+            <GraphModeToggle
+              mode={graphMode}
+              onChange={handleGraphModeChange}
+            />
             <span>{timelines.length} recent deliveries</span>
           </div>
         )
       }
     >
-      {status?.delivery_error ? (
+      {deliveryError ? (
         <div className="flex items-start gap-2 border-b border-warning/30 bg-warning/10 px-4 py-3 text-sm text-warning">
           <AlertTriangleIcon className="mt-0.5 size-4 shrink-0" />
-          <span>{status.delivery_error}</span>
+          <span>{deliveryError}</span>
         </div>
       ) : null}
 
@@ -293,9 +301,7 @@ function mergeEvents(
   fresh: DeliveryTimeline["simulator_events"],
   stored: DeliveryTimeline["simulator_events"]
 ) {
-  const byKey = new Map(
-    stored.map((event) => [eventDedupeKey(event), event])
-  )
+  const byKey = new Map(stored.map((event) => [eventDedupeKey(event), event]))
   for (const event of fresh) {
     byKey.set(eventDedupeKey(event), event)
   }
@@ -349,7 +355,10 @@ function isDeliveryTimeline(value: unknown): value is DeliveryTimeline {
 function dominantAttempt(timeline: DeliveryTimeline): CallAttempt {
   const events = timeline.simulator_events
   if (events.length <= 1) {
-    return { contextKey: events[0]?.operation_context ?? "", events: [...events] }
+    return {
+      contextKey: events[0]?.operation_context ?? "",
+      events: [...events],
+    }
   }
 
   const groups = new Map<string, CallEvent[]>()
@@ -391,7 +400,9 @@ function dominantAttempt(timeline: DeliveryTimeline): CallAttempt {
   // the chosen attempt's window so the lifecycle stays complete.
   const adopted = contextless.filter((event) => {
     const epoch = Date.parse(event.occurred_at)
-    return Number.isFinite(epoch) && epoch >= start - 2000 && epoch <= end + 2000
+    return (
+      Number.isFinite(epoch) && epoch >= start - 2000 && epoch <= end + 2000
+    )
   })
 
   const merged = [...chosen.events, ...adopted].sort(
@@ -671,7 +682,8 @@ function EventGraph({
                     <div
                       className={cn(
                         "rounded-md border bg-card px-2.5 py-2 shadow-xs",
-                        event.failed && "border-destructive/35 bg-destructive/10"
+                        event.failed &&
+                          "border-destructive/35 bg-destructive/10"
                       )}
                     >
                       <div className="flex items-center justify-between gap-2">
@@ -984,8 +996,7 @@ function stagesForTimeline(
     },
     {
       label: "Incoming",
-      state:
-        call || incomingTime || connectedTime ? "complete" : "waiting",
+      state: call || incomingTime || connectedTime ? "complete" : "waiting",
       detail: call?.state ?? (connectedTime ? "connected" : "waiting for ACS"),
       time: incomingTime ?? connectedTime,
       icon: <PhoneIncomingIcon className="size-3.5" />,
@@ -1027,7 +1038,10 @@ function playbackStageState(
   if (call?.state === "playing" || call?.state === "waiting_after_play") {
     return "active"
   }
-  if (call && ["busy", "disabled", "failed", "no_answer"].includes(call.state)) {
+  if (
+    call &&
+    ["busy", "disabled", "failed", "no_answer"].includes(call.state)
+  ) {
     return "failed"
   }
   // Event-derived completion when no simulator_call is attached.

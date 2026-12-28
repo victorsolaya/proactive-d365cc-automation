@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 
 import type {
   AppStatus,
+  CancelDeliveryTaskResult,
   Contact,
   ContactAddressBatchResult,
   ContactAddressResult,
@@ -9,13 +10,16 @@ import type {
   ContactConsentResult,
   DeleteProactiveDeliveriesResult,
   ContactStatusPatch,
+  DeliveryTaskOperation,
+  DeliveryTaskOperationResult,
   PatchStatusResult,
-  ProactiveDelivery,
+  ProactiveDeliveriesPayload,
   ProactiveEngagementConfig,
   Scenario,
   SetupStatus,
   StartProactiveExperimentInput,
   StartProactiveExperimentResult,
+  TrackedDeliveryTask,
 } from "./types"
 
 const simulatorKeys = {
@@ -29,8 +33,12 @@ const simulatorKeys = {
     [...simulatorKeys.all, "proactive-configs", apiKey] as const,
   proactiveDeliveries: (apiKey: string) =>
     [...simulatorKeys.all, "proactive-deliveries", apiKey] as const,
+  deliveryTasks: (apiKey: string) =>
+    [...simulatorKeys.all, "delivery-tasks", apiKey] as const,
   setup: () => [...simulatorKeys.all, "setup"] as const,
 }
+
+const deliveryTasksPath = "/api/proactive-engagement/delivery-tasks"
 
 export function useSetupStatusQuery() {
   return useQuery({
@@ -96,13 +104,102 @@ export function useProactiveDeliveriesQuery(
   return useQuery({
     queryKey: simulatorKeys.proactiveDeliveries(apiKey),
     queryFn: () =>
-      fetchMonitorJson<ProactiveDelivery[]>(
+      fetchMonitorJson<ProactiveDeliveriesPayload>(
         "/api/proactive-engagement/deliveries",
         apiKey
       ),
     enabled,
     refetchInterval: enabled && autoRefresh ? 3000 : false,
     refetchIntervalInBackground: true,
+  })
+}
+
+/**
+ * Delivery tasks are refreshed server-side on read, so the interval here also
+ * drives how often CCaaS_GetDeliveryTasks is called.
+ */
+export function useDeliveryTasksQuery(apiKey: string, autoRefresh: boolean) {
+  const enabled = Boolean(apiKey)
+
+  return useQuery({
+    queryKey: simulatorKeys.deliveryTasks(apiKey),
+    queryFn: () =>
+      fetchMonitorJson<TrackedDeliveryTask[]>(deliveryTasksPath, apiKey),
+    enabled,
+    refetchInterval: enabled && autoRefresh ? 5000 : false,
+    refetchIntervalInBackground: true,
+  })
+}
+
+export function useTrackDeliveryTaskMutation(apiKey: string) {
+  const queryClient = useQueryClient()
+
+  return useMutation({
+    mutationFn: (deliveryTaskId: string) =>
+      fetchMonitorJson<TrackedDeliveryTask | null>(deliveryTasksPath, apiKey, {
+        method: "POST",
+        body: JSON.stringify({ deliveryTaskId }),
+      }),
+    onSuccess: () =>
+      queryClient.invalidateQueries({
+        queryKey: simulatorKeys.deliveryTasks(apiKey),
+      }),
+  })
+}
+
+export function useCancelDeliveryTaskMutation(apiKey: string) {
+  const queryClient = useQueryClient()
+
+  return useMutation({
+    mutationFn: ({
+      deliveryTaskId,
+      cancel,
+    }: {
+      deliveryTaskId: string
+      cancel: boolean
+    }) =>
+      fetchMonitorJson<CancelDeliveryTaskResult>(
+        `${deliveryTasksPath}?deliveryTaskId=${encodeURIComponent(deliveryTaskId)}&cancel=${cancel}`,
+        apiKey,
+        { method: "DELETE" }
+      ),
+    onSuccess: async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({
+          queryKey: simulatorKeys.deliveryTasks(apiKey),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: simulatorKeys.proactiveDeliveries(apiKey),
+        }),
+      ])
+    },
+  })
+}
+
+export function useProactiveOperationMutation(apiKey: string) {
+  const queryClient = useQueryClient()
+
+  return useMutation({
+    mutationFn: (input: {
+      operation: DeliveryTaskOperation
+      configId?: string | null
+      deliveryId?: string | null
+    }) =>
+      fetchMonitorJson<DeliveryTaskOperationResult>(
+        "/api/proactive-engagement/operations",
+        apiKey,
+        { method: "POST", body: JSON.stringify(input) }
+      ),
+    onSuccess: async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({
+          queryKey: simulatorKeys.deliveryTasks(apiKey),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: simulatorKeys.proactiveDeliveries(apiKey),
+        }),
+      ])
+    },
   })
 }
 
@@ -126,6 +223,9 @@ export function useStartProactiveExperimentMutation(apiKey: string) {
         }),
         queryClient.invalidateQueries({
           queryKey: simulatorKeys.proactiveDeliveries(apiKey),
+        }),
+        queryClient.invalidateQueries({
+          queryKey: simulatorKeys.deliveryTasks(apiKey),
         }),
       ])
     },

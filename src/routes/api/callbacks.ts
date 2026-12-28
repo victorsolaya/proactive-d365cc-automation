@@ -2,7 +2,10 @@ import { createFileRoute } from "@tanstack/react-router"
 
 import { requireWebhookAccess } from "@/server/simulator/security.server"
 import { handleCallbackPayload } from "@/server/simulator/service.server"
-import { jsonError } from "@/server/simulator/web-response.server"
+import {
+  jsonError,
+  readWebhookJson,
+} from "@/server/simulator/web-response.server"
 
 export const Route = createFileRoute("/api/callbacks")({
   server: {
@@ -10,7 +13,7 @@ export const Route = createFileRoute("/api/callbacks")({
       POST: async ({ request }) => {
         try {
           requireWebhookAccess(request)
-          return handleCallbackPayload(await request.json())
+          return handleCallbackPayload(await readWebhookJson(request))
         } catch (error) {
           return jsonError(error)
         }

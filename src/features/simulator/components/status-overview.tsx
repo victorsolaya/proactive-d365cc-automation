@@ -15,28 +15,30 @@ import { Badge } from "@/components/ui/badge"
 import { Button, buttonVariants } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
 
-import type { AppStatus } from "../types"
+import type { AppStatus, ProactiveDeliveriesPayload } from "../types"
 import { Section } from "./section"
 
 export function StatusSummaryPopover({
   status,
+  deliveries,
   isLoading,
 }: {
   status: AppStatus | undefined
+  deliveries: ProactiveDeliveriesPayload | undefined
   isLoading: boolean
 }) {
-  const health = statusHealth(status, isLoading)
+  const health = statusHealth(status, deliveries, isLoading)
 
   return (
     <Popover.Root>
       <Popover.Trigger
         aria-label="Open system status details"
-        className={cn(
-          buttonVariants({ variant: "outline" }),
-          "justify-start"
-        )}
+        className={cn(buttonVariants({ variant: "outline" }), "justify-start")}
       >
-        <StatusIcon ok={health.tone === "success"} warning={health.tone === "warning"} />
+        <StatusIcon
+          ok={health.tone === "success"}
+          warning={health.tone === "warning"}
+        />
         <span>{health.label}</span>
         {status ? (
           <Badge variant="outline" className="ml-0.5 h-5 px-1.5 text-[11px]">
@@ -59,7 +61,11 @@ export function StatusSummaryPopover({
             <Popover.Description className="mt-1 text-xs text-muted-foreground">
               Current simulator, integration, and callback state.
             </Popover.Description>
-            <StatusPopoverContent status={status} isLoading={isLoading} />
+            <StatusPopoverContent
+              status={status}
+              deliveries={deliveries}
+              isLoading={isLoading}
+            />
           </Popover.Popup>
         </Popover.Positioner>
       </Popover.Portal>
@@ -168,9 +174,11 @@ export function StatusOverview({
 
 function StatusPopoverContent({
   status,
+  deliveries,
   isLoading,
 }: {
   status: AppStatus | undefined
+  deliveries: ProactiveDeliveriesPayload | undefined
   isLoading: boolean
 }) {
   if (isLoading && !status) {
@@ -233,15 +241,21 @@ function StatusPopoverContent({
       </div>
 
       <div className="grid gap-2 rounded-lg border p-3">
-        <DetailRow label="Scenarios" value={String(status.config.scenario_count)} />
-        <DetailRow label="Public base URL" value={status.config.public_base_url} />
+        <DetailRow
+          label="Scenarios"
+          value={String(status.config.scenario_count)}
+        />
+        <DetailRow
+          label="Public base URL"
+          value={status.config.public_base_url}
+        />
         <DetailRow
           label="Deliveries"
           value={
-            status.delivery_error ??
-            `${status.delivery_timelines.length} recent timeline rows`
+            deliveries?.error ??
+            `${deliveries?.timelines.length ?? 0} recent timeline rows`
           }
-          tone={status.delivery_error ? "warning" : "neutral"}
+          tone={deliveries?.error ? "warning" : "neutral"}
         />
         <DetailRow
           label="Recent errors"
@@ -299,7 +313,7 @@ function DetailRow({
       </div>
       <div
         className={cn(
-          "min-w-0 break-words font-medium",
+          "min-w-0 font-medium break-words",
           tone === "warning" && "text-warning"
         )}
       >
@@ -452,11 +466,12 @@ function textToneClass(tone: "success" | "warning" | "destructive") {
 
 function statusHealth(
   status: AppStatus | undefined,
+  deliveries: ProactiveDeliveriesPayload | undefined,
   isLoading: boolean
 ): { label: string; tone: "success" | "warning" | "destructive" } {
   if (isLoading && !status) return { label: "Status", tone: "warning" }
   if (!status) return { label: "Status", tone: "destructive" }
-  if (status.config.config_issues.length || status.delivery_error) {
+  if (status.config.config_issues.length || deliveries?.error) {
     return { label: "Status", tone: "warning" }
   }
   if (status.recent_errors.length) return { label: "Status", tone: "warning" }

@@ -1,8 +1,18 @@
+/**
+ * Stored as free text in <prefix>_ccsim_reachabilitystatus, so new behaviors
+ * need no change to the managed solution. Each one maps to an expected
+ * Dynamics 365 outcome in outcomes.ts.
+ */
 export const reachabilityStatuses = [
   "reachable",
   "busy",
   "no_answer",
+  "decline",
   "voicemail",
+  "silent",
+  "sit_tone",
+  "fax_tone",
+  "answer_then_hangup",
   "disabled",
   "unknown",
 ] as const
@@ -21,6 +31,7 @@ export type CallState =
   | "disconnected"
   | "failed"
   | "no_answer"
+  | "declined"
 
 export type Scenario = {
   name: string
@@ -91,6 +102,8 @@ export type ProactiveExperimentDeliveryResult = {
   fullname: string
   telephone1: string | null
   deliveryId: string | null
+  /** Only CCaaS_CreateProactiveDelivery returns this; needed to poll the task. */
+  deliveryTaskId: string | null
   error: string | null
 }
 
@@ -98,6 +111,90 @@ export type StartProactiveExperimentResult = {
   requested: number
   created: ProactiveExperimentDeliveryResult[]
   failed: ProactiveExperimentDeliveryResult[]
+  /** Correlation id sent as RequestId, so the run can be found in Dataverse. */
+  requestId: string
+  /**
+   * False when the environment only exposes the first-generation
+   * CCaaS_CreateProactiveVoiceDelivery action, which returns no task id. The
+   * task panel and the assertion matrix stay empty in that case.
+   */
+  taskTrackingAvailable: boolean
+}
+
+/** One attempt inside a delivery task, as returned by CCaaS_GetDeliveryTasks. */
+export type DeliveryTaskDelivery = {
+  id: string | null
+  status: string | null
+  result: string | null
+  /** SIP response code from the telephony layer, e.g. 486 for Busy Here. */
+  sip_code: number | null
+  sip_message: string | null
+}
+
+export type ContactChainingStatus = {
+  current_loop_number: number | null
+  current_contact_index_attempted: number | null
+  current_contact_id_attempted: string | null
+  current_phone_index_attempted: number | null
+  current_phone_number_type_id_attempted: string | null
+  total_contacts_in_chain: number | null
+  total_phones_in_current_contact: number | null
+  total_phones_in_chain: number | null
+  total_eligible_phones_in_chain: number | null
+  total_eligible_phones_in_current_contact: number | null
+  are_loops_exhausted: boolean | null
+  is_chain_exhausted: boolean | null
+  seq_no: number | null
+  last_delivery_result: string | null
+}
+
+export type DeliveryTaskSnapshot = {
+  delivery_task_id: string
+  organization_id: string | null
+  status: string | null
+  retry_count: number | null
+  max_retry_count: number | null
+  when_created: string | null
+  next_scheduled_time: string | null
+  last_attempted_time: string | null
+  fallback_attempted: boolean | null
+  channel_type: string | null
+  proactive_engagement_config_id: string | null
+  expiration_date: string | null
+  reattempt_delay: number | null
+  reattempt_settings: number[]
+  contact_ids: string[]
+  request_id: string | null
+  customer_reached: boolean | null
+  callback_attempt_count: number | null
+  contact_chaining_status: ContactChainingStatus | null
+  deliveries: DeliveryTaskDelivery[]
+}
+
+export type TrackedDeliveryTask = {
+  delivery_task_id: string
+  /** Set when the simulator started the run itself. */
+  request_id: string | null
+  config_id: string | null
+  contact_ids: string[]
+  tracked_at: string
+  last_polled_at: string | null
+  poll_error: string | null
+  snapshot: DeliveryTaskSnapshot | null
+}
+
+export type DeliveryTaskOperation = "Suspend" | "Resume" | "Cancel"
+
+export type DeliveryTaskOperationResult = {
+  operation: DeliveryTaskOperation
+  configId: string | null
+  deliveryId: string | null
+  accepted: boolean
+}
+
+export type CancelDeliveryTaskResult = {
+  deliveryTaskId: string
+  cancelled: boolean
 }
 
 export type DeleteProactiveDeliveriesResult = {
@@ -159,10 +256,18 @@ export type ContactAddressBatchResult = {
 export type ActiveCall = {
   server_call_id: string | null
   call_connection_id: string | null
+  /**
+   * ACS call correlation id. msdyn_call_id on the proactive delivery is
+   * documented as the correlationId of the Azure Communication Services call,
+   * which makes this the strongest join between a delivery and an attempt.
+   */
+  correlation_id: string | null
   operation_context: string
   from_number: string | null
   to_number: string | null
   scenario_name: string
+  /** Reachability behavior in force when the call arrived. */
+  reachability: ReachabilityStatus | null
   state: CallState
   current_action: string | null
   incoming_call_time: string
@@ -181,6 +286,7 @@ export type ProactiveDelivery = {
   delivery_id: string | null
   tracking_id: string | null
   call_id: string | null
+  proactive_engagement_config_id: string | null
   channel: string | null
   dial_mode_type: string | null
   to_address: string | null
@@ -216,7 +322,9 @@ export type DataverseRecordLink = {
   url: string
 }
 
-export type DeliveryCorrelation = "call_id" | "phone" | "unmatched"
+export type DeliveryCorrelation =
+  /** msdyn_call_id matched the ACS correlationId of an attempt. */
+  "correlation_id" | "call_id" | "phone" | "unmatched"
 
 export type DeliveryTimeline = {
   id: string
@@ -228,12 +336,23 @@ export type DeliveryTimeline = {
   simulator_events: CallEvent[]
 }
 
+/**
+ * One Dataverse read serves both the delivery table and the timeline, so the
+ * monitor does not poll the same rows twice from two different endpoints.
+ */
+export type ProactiveDeliveriesPayload = {
+  deliveries: ProactiveDelivery[]
+  timelines: DeliveryTimeline[]
+  error: string | null
+}
+
 export type CallEvent = {
   event_type: string
   message: string
   occurred_at: string
   server_call_id: string | null
   call_connection_id: string | null
+  correlation_id: string | null
   operation_context: string | null
   scenario_name: string | null
   to_number: string | null
@@ -256,7 +375,13 @@ export type ConfigStatus = {
 }
 
 export type ConfigIssue = {
-  area: "Monitor" | "ACS" | "TTS" | "Dataverse" | "Callback URL"
+  area:
+    | "Monitor"
+    | "ACS"
+    | "TTS"
+    | "Dataverse"
+    | "Contact Center"
+    | "Callback URL"
   title: string
   description: string
   envVars: string[]
@@ -269,8 +394,6 @@ export type AppStatus = {
   config: ConfigStatus
   active_call_count: number
   active_calls: ActiveCall[]
-  delivery_timelines: DeliveryTimeline[]
-  delivery_error: string | null
   recent_events: CallEvent[]
   recent_errors: CallEvent[]
 }

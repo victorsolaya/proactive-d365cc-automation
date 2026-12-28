@@ -134,7 +134,7 @@ describe("simulator service", () => {
     await vi.waitFor(() => {
       expect(appStatus().recent_events[0]).toMatchObject({
         event_type: "Reject.Busy",
-        message: "rejectCall was invoked with Busy.",
+        message: "rejectCall was invoked with reason 'busy'.",
         to_number: "+491234000002",
       })
     })
@@ -179,7 +179,7 @@ describe("simulator service", () => {
     await vi.waitFor(() => {
       expect(appStatus().recent_events[0]).toMatchObject({
         event_type: "Reject.Forbidden",
-        message: "rejectCall was invoked with Forbidden.",
+        message: "rejectCall was invoked with reason 'forbidden'.",
         to_number: "+491234999001",
       })
     })
@@ -367,6 +367,7 @@ function proactiveDelivery(
     delivery_id: null,
     tracking_id: null,
     call_id: null,
+    proactive_engagement_config_id: null,
     channel: null,
     dial_mode_type: null,
     to_address: null,
@@ -399,6 +400,8 @@ function proactiveDelivery(
 
 function activeCall(overrides: Partial<ActiveCall>): ActiveCall {
   return {
+    correlation_id: null,
+    reachability: null,
     server_call_id: null,
     call_connection_id: null,
     operation_context: "ccsim:test",
@@ -427,6 +430,7 @@ function callEventForTest(overrides: Partial<CallEvent>): CallEvent {
     occurred_at: "2026-05-28T10:00:00.000Z",
     server_call_id: null,
     call_connection_id: null,
+    correlation_id: null,
     operation_context: null,
     scenario_name: null,
     to_number: null,

@@ -74,7 +74,9 @@ export function EventStream({
                   <div
                     className={cn(
                       "text-xs",
-                      event.error ? "text-destructive" : "text-muted-foreground/70"
+                      event.error
+                        ? "text-destructive"
+                        : "text-muted-foreground/70"
                     )}
                   >
                     {formatRelative(event.occurred_at, newestEpoch)}

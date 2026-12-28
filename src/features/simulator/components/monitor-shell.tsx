@@ -22,19 +22,24 @@ import {
 import { Switch } from "@/components/ui/switch"
 
 import {
+  useCancelDeliveryTaskMutation,
+  useDeliveryTasksQuery,
   useMonitorContactsQuery,
   useMonitorScenariosQuery,
   useMonitorStatusQuery,
   useDeleteProactiveDeliveriesMutation,
   useProactiveDeliveriesQuery,
   useProactiveEngagementConfigsQuery,
+  useProactiveOperationMutation,
   useSaveScenariosMutation,
   useSetupStatusQuery,
   useStartProactiveExperimentMutation,
+  useTrackDeliveryTaskMutation,
 } from "../queries"
 import { reachabilityStatuses } from "../types"
 import type {
   ConfigIssue,
+  DeliveryTaskOperation,
   ReachabilityStatus,
   Scenario,
   StartProactiveExperimentResult,
@@ -75,11 +80,15 @@ export function MonitorShell() {
     apiKey,
     autoRefresh
   )
+  const deliveryTasksQuery = useDeliveryTasksQuery(apiKey, autoRefresh)
   const saveScenariosMutation = useSaveScenariosMutation(apiKey)
   const startProactiveExperimentMutation =
     useStartProactiveExperimentMutation(apiKey)
   const deleteProactiveDeliveriesMutation =
     useDeleteProactiveDeliveriesMutation(apiKey)
+  const trackDeliveryTaskMutation = useTrackDeliveryTaskMutation(apiKey)
+  const cancelDeliveryTaskMutation = useCancelDeliveryTaskMutation(apiKey)
+  const proactiveOperationMutation = useProactiveOperationMutation(apiKey)
   const setupQuery = useSetupStatusQuery()
 
   React.useEffect(() => {
@@ -113,6 +122,7 @@ export function MonitorShell() {
       scenariosQuery.refetch(),
       proactiveConfigsQuery.refetch(),
       proactiveDeliveriesQuery.refetch(),
+      deliveryTasksQuery.refetch(),
     ])
     setLastRefresh(new Date().toLocaleTimeString())
   }
@@ -133,6 +143,26 @@ export function MonitorShell() {
     if (!confirmed) return
 
     deleteProactiveDeliveriesMutation.mutate()
+  }
+
+  const cancelDeliveryTask = (deliveryTaskId: string) => {
+    const confirmed = window.confirm(
+      "Cancel all pending and future attempts for this delivery task?"
+    )
+    if (!confirmed) return
+
+    cancelDeliveryTaskMutation.mutate({ deliveryTaskId, cancel: true })
+  }
+
+  const untrackDeliveryTask = (deliveryTaskId: string) => {
+    cancelDeliveryTaskMutation.mutate({ deliveryTaskId, cancel: false })
+  }
+
+  const runProactiveOperation = (
+    operation: DeliveryTaskOperation,
+    configId: string
+  ) => {
+    proactiveOperationMutation.mutate({ operation, configId })
   }
 
   const configIssues = React.useMemo(
@@ -208,6 +238,7 @@ export function MonitorShell() {
             {showSetupMode ? null : (
               <StatusSummaryPopover
                 status={statusQuery.data}
+                deliveries={proactiveDeliveriesQuery.data}
                 isLoading={statusQuery.isPending}
               />
             )}
@@ -262,7 +293,9 @@ export function MonitorShell() {
               contactsCount={contactsQuery.data?.length ?? 0}
               activeCallsCount={statusQuery.data?.active_calls.length ?? 0}
               eventCount={statusQuery.data?.recent_events.length ?? 0}
-              timelineCount={statusQuery.data?.delivery_timelines.length ?? 0}
+              timelineCount={
+                proactiveDeliveriesQuery.data?.timelines.length ?? 0
+              }
               scenarioCount={scenarioOptions.length}
               proactiveConfigCount={proactiveConfigsQuery.data?.length ?? 0}
               onChange={setActiveTab}
@@ -303,16 +336,26 @@ export function MonitorShell() {
               <ProactiveExperimentTab
                 configs={proactiveConfigsQuery.data ?? []}
                 contacts={contactsQuery.data ?? []}
-                deliveries={proactiveDeliveriesQuery.data ?? []}
+                deliveries={proactiveDeliveriesQuery.data?.deliveries ?? []}
+                timelines={proactiveDeliveriesQuery.data?.timelines ?? []}
+                deliveryTasks={deliveryTasksQuery.data ?? []}
                 activeCalls={statusQuery.data?.active_calls ?? []}
                 events={statusQuery.data?.recent_events ?? []}
                 isConfigsLoading={proactiveConfigsQuery.isPending}
                 isContactsLoading={contactsQuery.isPending}
                 isDeliveriesLoading={proactiveDeliveriesQuery.isPending}
+                isDeliveryTasksLoading={deliveryTasksQuery.isPending}
                 isStarting={startProactiveExperimentMutation.isPending}
                 isDeleting={deleteProactiveDeliveriesMutation.isPending}
+                isTrackingTask={trackDeliveryTaskMutation.isPending}
+                isCancellingTask={cancelDeliveryTaskMutation.isPending}
+                isRunningOperation={proactiveOperationMutation.isPending}
                 startError={startProactiveExperimentMutation.error}
                 deleteError={deleteProactiveDeliveriesMutation.error}
+                deliveryTasksError={deliveryTasksQuery.error}
+                trackTaskError={trackDeliveryTaskMutation.error}
+                cancelTaskError={cancelDeliveryTaskMutation.error}
+                operationError={proactiveOperationMutation.error}
                 lastResult={lastProactiveResult}
                 revealSensitive={revealSensitive}
                 onStart={startProactiveExperiment}
@@ -320,6 +363,12 @@ export function MonitorShell() {
                   void proactiveDeliveriesQuery.refetch()
                 }
                 onDeleteDeliveries={deleteProactiveDeliveries}
+                onTrackTask={(deliveryTaskId) =>
+                  trackDeliveryTaskMutation.mutate(deliveryTaskId)
+                }
+                onCancelTask={cancelDeliveryTask}
+                onUntrackTask={untrackDeliveryTask}
+                onOperation={runProactiveOperation}
               />
             </div>
 
@@ -335,7 +384,7 @@ export function MonitorShell() {
                 revealSensitive={revealSensitive}
               />
               <DeliveryTimelineBoard
-                status={statusQuery.data}
+                deliveries={proactiveDeliveriesQuery.data}
                 revealSensitive={revealSensitive}
               />
               <EventStream

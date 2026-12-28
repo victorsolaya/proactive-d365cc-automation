@@ -14,7 +14,13 @@ export const Route = createFileRoute("/api/proactive-engagement/deliveries")({
       GET: async ({ request }) => {
         try {
           requireMonitorAccess(request)
-          return Response.json(await proactiveDeliveries())
+          const params = new URL(request.url).searchParams
+          return Response.json(
+            await proactiveDeliveries({
+              configId: params.get("configId"),
+              createdSince: params.get("createdSince"),
+            })
+          )
         } catch (error) {
           return jsonError(error)
         }

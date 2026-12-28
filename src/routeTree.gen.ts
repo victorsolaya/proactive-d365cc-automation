@@ -18,6 +18,8 @@ import { Route as ApiScenariosRouteImport } from './routes/api/scenarios'
 import { Route as ApiIncomingCallRouteImport } from './routes/api/incomingCall'
 import { Route as ApiContactsRouteImport } from './routes/api/contacts'
 import { Route as ApiCallbacksRouteImport } from './routes/api/callbacks'
+import { Route as ApiProactiveEngagementOperationsRouteImport } from './routes/api/proactive-engagement/operations'
+import { Route as ApiProactiveEngagementDeliveryTasksRouteImport } from './routes/api/proactive-engagement/delivery-tasks'
 import { Route as ApiProactiveEngagementDeliveriesRouteImport } from './routes/api/proactive-engagement/deliveries'
 import { Route as ApiProactiveEngagementConfigsRouteImport } from './routes/api/proactive-engagement/configs'
 import { Route as ApiContactsAddressRouteImport } from './routes/api/contacts/address'
@@ -25,6 +27,7 @@ import { Route as ApiMediaVoicemailToneWavRouteImport } from './routes/api/media
 import { Route as ApiContactsContactIdSimulatorStatusRouteImport } from './routes/api/contacts/$contactId/simulator-status'
 import { Route as ApiContactsContactIdConsentRouteImport } from './routes/api/contacts/$contactId/consent'
 import { Route as ApiContactsContactIdAddressRouteImport } from './routes/api/contacts/$contactId/address'
+import { Route as ApiMediaToneKindWavRouteImport } from './routes/api/media/tone.$kind.wav'
 
 const MonitorRoute = MonitorRouteImport.update({
   id: '/monitor',
@@ -71,6 +74,18 @@ const ApiCallbacksRoute = ApiCallbacksRouteImport.update({
   path: '/api/callbacks',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiProactiveEngagementOperationsRoute =
+  ApiProactiveEngagementOperationsRouteImport.update({
+    id: '/api/proactive-engagement/operations',
+    path: '/api/proactive-engagement/operations',
+    getParentRoute: () => rootRouteImport,
+  } as any)
+const ApiProactiveEngagementDeliveryTasksRoute =
+  ApiProactiveEngagementDeliveryTasksRouteImport.update({
+    id: '/api/proactive-engagement/delivery-tasks',
+    path: '/api/proactive-engagement/delivery-tasks',
+    getParentRoute: () => rootRouteImport,
+  } as any)
 const ApiProactiveEngagementDeliveriesRoute =
   ApiProactiveEngagementDeliveriesRouteImport.update({
     id: '/api/proactive-engagement/deliveries',
@@ -112,6 +127,11 @@ const ApiContactsContactIdAddressRoute =
     path: '/$contactId/address',
     getParentRoute: () => ApiContactsRoute,
   } as any)
+const ApiMediaToneKindWavRoute = ApiMediaToneKindWavRouteImport.update({
+  id: '/api/media/tone/$kind/wav',
+  path: '/api/media/tone/$kind/wav',
+  getParentRoute: () => rootRouteImport,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
@@ -126,10 +146,13 @@ export interface FileRoutesByFullPath {
   '/api/contacts/address': typeof ApiContactsAddressRoute
   '/api/proactive-engagement/configs': typeof ApiProactiveEngagementConfigsRoute
   '/api/proactive-engagement/deliveries': typeof ApiProactiveEngagementDeliveriesRoute
+  '/api/proactive-engagement/delivery-tasks': typeof ApiProactiveEngagementDeliveryTasksRoute
+  '/api/proactive-engagement/operations': typeof ApiProactiveEngagementOperationsRoute
   '/api/contacts/$contactId/address': typeof ApiContactsContactIdAddressRoute
   '/api/contacts/$contactId/consent': typeof ApiContactsContactIdConsentRoute
   '/api/contacts/$contactId/simulator-status': typeof ApiContactsContactIdSimulatorStatusRoute
   '/api/media/voicemail-tone/wav': typeof ApiMediaVoicemailToneWavRoute
+  '/api/media/tone/$kind/wav': typeof ApiMediaToneKindWavRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
@@ -144,10 +167,13 @@ export interface FileRoutesByTo {
   '/api/contacts/address': typeof ApiContactsAddressRoute
   '/api/proactive-engagement/configs': typeof ApiProactiveEngagementConfigsRoute
   '/api/proactive-engagement/deliveries': typeof ApiProactiveEngagementDeliveriesRoute
+  '/api/proactive-engagement/delivery-tasks': typeof ApiProactiveEngagementDeliveryTasksRoute
+  '/api/proactive-engagement/operations': typeof ApiProactiveEngagementOperationsRoute
   '/api/contacts/$contactId/address': typeof ApiContactsContactIdAddressRoute
   '/api/contacts/$contactId/consent': typeof ApiContactsContactIdConsentRoute
   '/api/contacts/$contactId/simulator-status': typeof ApiContactsContactIdSimulatorStatusRoute
   '/api/media/voicemail-tone/wav': typeof ApiMediaVoicemailToneWavRoute
+  '/api/media/tone/$kind/wav': typeof ApiMediaToneKindWavRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -163,10 +189,13 @@ export interface FileRoutesById {
   '/api/contacts/address': typeof ApiContactsAddressRoute
   '/api/proactive-engagement/configs': typeof ApiProactiveEngagementConfigsRoute
   '/api/proactive-engagement/deliveries': typeof ApiProactiveEngagementDeliveriesRoute
+  '/api/proactive-engagement/delivery-tasks': typeof ApiProactiveEngagementDeliveryTasksRoute
+  '/api/proactive-engagement/operations': typeof ApiProactiveEngagementOperationsRoute
   '/api/contacts/$contactId/address': typeof ApiContactsContactIdAddressRoute
   '/api/contacts/$contactId/consent': typeof ApiContactsContactIdConsentRoute
   '/api/contacts/$contactId/simulator-status': typeof ApiContactsContactIdSimulatorStatusRoute
   '/api/media/voicemail-tone/wav': typeof ApiMediaVoicemailToneWavRoute
+  '/api/media/tone/$kind/wav': typeof ApiMediaToneKindWavRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -183,10 +212,13 @@ export interface FileRouteTypes {
     | '/api/contacts/address'
     | '/api/proactive-engagement/configs'
     | '/api/proactive-engagement/deliveries'
+    | '/api/proactive-engagement/delivery-tasks'
+    | '/api/proactive-engagement/operations'
     | '/api/contacts/$contactId/address'
     | '/api/contacts/$contactId/consent'
     | '/api/contacts/$contactId/simulator-status'
     | '/api/media/voicemail-tone/wav'
+    | '/api/media/tone/$kind/wav'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
@@ -201,10 +233,13 @@ export interface FileRouteTypes {
     | '/api/contacts/address'
     | '/api/proactive-engagement/configs'
     | '/api/proactive-engagement/deliveries'
+    | '/api/proactive-engagement/delivery-tasks'
+    | '/api/proactive-engagement/operations'
     | '/api/contacts/$contactId/address'
     | '/api/contacts/$contactId/consent'
     | '/api/contacts/$contactId/simulator-status'
     | '/api/media/voicemail-tone/wav'
+    | '/api/media/tone/$kind/wav'
   id:
     | '__root__'
     | '/'
@@ -219,10 +254,13 @@ export interface FileRouteTypes {
     | '/api/contacts/address'
     | '/api/proactive-engagement/configs'
     | '/api/proactive-engagement/deliveries'
+    | '/api/proactive-engagement/delivery-tasks'
+    | '/api/proactive-engagement/operations'
     | '/api/contacts/$contactId/address'
     | '/api/contacts/$contactId/consent'
     | '/api/contacts/$contactId/simulator-status'
     | '/api/media/voicemail-tone/wav'
+    | '/api/media/tone/$kind/wav'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -237,7 +275,10 @@ export interface RootRouteChildren {
   ApiStatusRoute: typeof ApiStatusRoute
   ApiProactiveEngagementConfigsRoute: typeof ApiProactiveEngagementConfigsRoute
   ApiProactiveEngagementDeliveriesRoute: typeof ApiProactiveEngagementDeliveriesRoute
+  ApiProactiveEngagementDeliveryTasksRoute: typeof ApiProactiveEngagementDeliveryTasksRoute
+  ApiProactiveEngagementOperationsRoute: typeof ApiProactiveEngagementOperationsRoute
   ApiMediaVoicemailToneWavRoute: typeof ApiMediaVoicemailToneWavRoute
+  ApiMediaToneKindWavRoute: typeof ApiMediaToneKindWavRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -305,6 +346,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiCallbacksRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/proactive-engagement/operations': {
+      id: '/api/proactive-engagement/operations'
+      path: '/api/proactive-engagement/operations'
+      fullPath: '/api/proactive-engagement/operations'
+      preLoaderRoute: typeof ApiProactiveEngagementOperationsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/proactive-engagement/delivery-tasks': {
+      id: '/api/proactive-engagement/delivery-tasks'
+      path: '/api/proactive-engagement/delivery-tasks'
+      fullPath: '/api/proactive-engagement/delivery-tasks'
+      preLoaderRoute: typeof ApiProactiveEngagementDeliveryTasksRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/proactive-engagement/deliveries': {
       id: '/api/proactive-engagement/deliveries'
       path: '/api/proactive-engagement/deliveries'
@@ -354,6 +409,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiContactsContactIdAddressRouteImport
       parentRoute: typeof ApiContactsRoute
     }
+    '/api/media/tone/$kind/wav': {
+      id: '/api/media/tone/$kind/wav'
+      path: '/api/media/tone/$kind/wav'
+      fullPath: '/api/media/tone/$kind/wav'
+      preLoaderRoute: typeof ApiMediaToneKindWavRouteImport
+      parentRoute: typeof rootRouteImport
+    }
   }
 }
 
@@ -388,7 +450,11 @@ const rootRouteChildren: RootRouteChildren = {
   ApiStatusRoute: ApiStatusRoute,
   ApiProactiveEngagementConfigsRoute: ApiProactiveEngagementConfigsRoute,
   ApiProactiveEngagementDeliveriesRoute: ApiProactiveEngagementDeliveriesRoute,
+  ApiProactiveEngagementDeliveryTasksRoute:
+    ApiProactiveEngagementDeliveryTasksRoute,
+  ApiProactiveEngagementOperationsRoute: ApiProactiveEngagementOperationsRoute,
   ApiMediaVoicemailToneWavRoute: ApiMediaVoicemailToneWavRoute,
+  ApiMediaToneKindWavRoute: ApiMediaToneKindWavRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

@@ -38,6 +38,8 @@ way.
 - [Azure Communication Services Setup](#azure-communication-services-setup)
 - [Dataverse Setup](#dataverse-setup)
 - [How To Use It](#how-to-use-it)
+- [Simulated Behaviors And Expected Outcomes](#simulated-behaviors-and-expected-outcomes)
+- [Delivery Tasks And Dialer Control](#delivery-tasks-and-dialer-control)
 - [Configuration](#configuration)
 - [Monitor UI](#monitor-ui)
 - [Dataverse Fields](#dataverse-fields)
@@ -52,7 +54,10 @@ way.
 | Proactive engagement testing | Makes it practical to test outbound voice engagements without coordinating real people and phones. |
 | Dial-mode validation | Helps observe how preview, progressive, predictive, and Copilot-led engagements behave against controlled customer outcomes. |
 | Contact simulator | Lists Dataverse contacts or sample contacts and lets each number behave like a different customer. |
-| Reachability | Supports answered, busy, no answer, voicemail, and disabled/unavailable states. |
+| Reachability | Supports answered, busy, no answer, declined, voicemail, silent, SIT tone, fax tone, answer-then-hangup, and disabled states. |
+| Delivery task tracking | Polls `CCaaS_GetDeliveryTasks` for retry counters, the next scheduled attempt, contact chaining progress, and the per-attempt SIP code and message. |
+| Outcome assertions | Compares the behavior the simulator produced against the documented expected result and SIP code, with PASS/FAIL per attempt. |
+| Dialer control | Suspends, resumes, or cancels a proactive engagement configuration mid-test through `CCaaS_CreateOperation`, and cancels a single task through `CCaaS_CancelDeliveryTask`. |
 | Scenario control | Selects TTS/playback scenarios dynamically from `config/scenarios.sample.json` or `SCENARIOS_PATH`. |
 | ACS Call Automation | Answers incoming calls, rejects busy/forbidden calls, plays TTS, plays a voicemail tone, and hangs up. |
 | Dataverse Web API | Reads and patches contact simulator fields, last call result, last call timestamp, addresses, and consent. |
@@ -395,7 +400,7 @@ custom columns on the `contact` table.
 | Logical name | Display name | Type | Used for |
 | --- | --- | --- | --- |
 | `jkalz_ccsim_enabled` | `ccsim_enabled` | Two options | Includes or disables the contact for simulator handling. |
-| `jkalz_ccsim_reachabilitystatus` | `CC Simulator Reachability Status` | Text | Simulated outcome: `reachable`, `busy`, `no_answer`, `voicemail`, `disabled`, or `unknown`. |
+| `jkalz_ccsim_reachabilitystatus` | `CC Simulator Reachability Status` | Text | Simulated behavior. See [Simulated Behaviors And Expected Outcomes](#simulated-behaviors-and-expected-outcomes). |
 | `jkalz_ccsim_scenario` | `CC Simulator Scenario` | Text | Scenario name from the app scenario config, for example `instant-answer` or `slow-answer`. |
 | `jkalz_ccsim_lastcallresult` | `CC Simulator Last Call Result` | Text | Last simulator result written when an incoming call is handled. |
 | `jkalz_ccsim_lastcallat` | `CC Simulator Last Call At` | Date and time | Timestamp for the last handled incoming call. |
@@ -473,8 +478,99 @@ different contact states to compare pacing, retries, representative reservation,
 AI handoff, voicemail handling, and no-answer behavior.
 
 The Delivery Timeline correlates recent `msdyn_proactive_delivery` rows with
-simulator calls and events by call id or phone number. Recent correlated rows are
-cached in browser storage so the timeline remains available after a page reload.
+simulator calls and events. It matches on the Azure Communication Services
+`correlationId` first, because `msdyn_call_id` is documented as that value, then
+falls back to the other call ids and finally to phone number plus time. Recent
+correlated rows are cached in browser storage so the timeline remains available
+after a page reload.
+
+## Simulated Behaviors And Expected Outcomes
+
+Each contact's reachability status is a behavior the simulator performs on the
+incoming call. Every behavior targets a specific documented outcome, which is
+what makes the assertion matrix possible.
+
+| Status | What the simulator does | Expected Dynamics 365 result | SIP |
+| --- | --- | --- | --- |
+| `reachable` | Answers and speaks the configured scenario. | `LiveAnswer` | - |
+| `busy` | `rejectCall` with reason `busy`. | `Busy` | 486, 600 |
+| `decline` | `rejectCall` with reason `none`, declining the invite. | `NoAnswer` | 603, 607 |
+| `no_answer` | Leaves the call ringing without answering or rejecting. | `CallFailed` | 408, 480 |
+| `voicemail` | Answers, plays a greeting, then a beep. | `AnsweringMachine` | - |
+| `silent` | Answers and plays nothing until hangup. | `Undetermined` | - |
+| `sit_tone` | Answers and plays a Special Information Tone. | `NotAHandset` | - |
+| `fax_tone` | Answers and plays a fax calling tone. | `NotAHandset` | - |
+| `answer_then_hangup` | Answers and hangs up immediately. | `CallEnded` | - |
+| `disabled` | `rejectCall` with reason `forbidden`. | not documented | 403 |
+
+> [!IMPORTANT]
+> `no_answer` does **not** produce `NoAnswer`. A silent ring times out, and
+> Dynamics 365 records that as `CallFailed` (408/480). Use `decline` to produce
+> `NoAnswer` (603). The assertion matrix states this explicitly rather than
+> hiding it.
+
+Because the status is stored as text in `<prefix>_ccsim_reachabilitystatus`,
+these behaviors need no change to the managed solution.
+
+`disabled` maps to SIP 403, which is absent from the documented outcome table.
+The matrix reports such attempts as `undocumented` and shows the result that was
+actually reported, so a live environment can confirm the mapping.
+
+The `sit_tone` and `fax_tone` behaviors play generated WAV tones served from
+`/api/media/tone/:kind/wav`. ACS fetches them from `PUBLIC_BASE_URL`, so that
+origin must be publicly reachable for those behaviors to work.
+
+## Delivery Tasks And Dialer Control
+
+The Proactive Engagement tab tracks delivery tasks through
+[`CCaaS_GetDeliveryTasks`](https://learn.microsoft.com/en-us/dynamics365/contact-center/extend/api/ccaas_getdeliverytasks),
+which exposes state the delivery table does not: retry counters, the next
+scheduled attempt, the expiration window, contact chaining progress, and each
+attempt's `status`, `result`, `sipCode` and `sipMessage`.
+
+```mermaid
+flowchart LR
+  Start["Start experiment"] --> Create["CCaaS_CreateProactiveDelivery"]
+  Create --> TaskId["DeliveryTaskId"]
+  TaskId --> Poll["CCaaS_GetDeliveryTasks<br/>every DELIVERY_TASK_POLL_MS"]
+  Poll --> Attempts["deliveries[]<br/>status + result + sipCode"]
+  Attempts --> Assert["Outcome assertions<br/>expected vs reported"]
+  TaskId --> Cancel["CCaaS_CancelDeliveryTask"]
+  Config["Config id"] --> Operation["CCaaS_CreateOperation<br/>Suspend / Resume / Cancel"]
+```
+
+Tasks are registered two ways:
+
+1. Automatically, when an experiment is started from the monitor.
+2. Manually, by pasting a task id into **Track task id**. Use this for runs
+   started by a Customer Insights - Journeys journey, where the task id never
+   passes through the simulator.
+
+Polling stops once a task reaches `Complete`, `Expired`, `Cancelled` or `Error`,
+and finished tasks leave the watch list after `DELIVERY_TASK_RETENTION_MS`.
+
+**Dialer control.** Suspend, Resume and Cancel in the experiment header call
+`CCaaS_CreateOperation` for the selected configuration. Suspend stops the dialer
+without touching the workstream, which is how pacing and resume behavior get
+tested. Cancel task in the Delivery Tasks panel calls
+`CCaaS_CancelDeliveryTask` for one task only.
+
+> [!IMPORTANT]
+> `CCaaS_GetDeliveryTasks` requires the **Omnichannel agent** or **Omnichannel
+> supervisor** role. The Dataverse application user this app authenticates as
+> needs that role, otherwise the panel reports a 403.
+
+### API migration
+
+The experiment launcher calls
+[`CCaaS_CreateProactiveDelivery`](https://learn.microsoft.com/en-us/dynamics365/contact-center/extend/api/ccaas_createproactivedelivery),
+which returns `DeliveryTaskId` and supports request ids, priority, contact
+chaining and per-contact windows. If an environment does not expose that action,
+the app falls back to the first-generation
+`CCaaS_CreateProactiveVoiceDelivery`, logs
+`Ccaas.CreateProactiveDelivery.Unavailable` in the event stream, and marks the
+result as degraded. That legacy action returns no task id, so the task panel and
+assertion matrix stay empty for those runs.
 
 ## Configuration
 
@@ -500,6 +596,21 @@ point.
 | `DATAVERSE_CLIENT_ID` | App registration client ID. |
 | `DATAVERSE_CLIENT_SECRET` | App registration client secret. |
 | `DATAVERSE_CONTACT_FIELD_PREFIX` | Prefix for custom contact fields, for example `new` or `jkalz`. |
+
+The Dataverse application user needs the **Omnichannel agent** or **Omnichannel
+supervisor** role for the CCaaS APIs, on top of read/write access to contacts,
+the simulator fields, addresses, and consent records.
+
+### Tuning
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `DATAVERSE_REQUEST_TIMEOUT_MS` | `20000` | Per-request timeout for the Dataverse client. |
+| `DATAVERSE_CACHE_TTL_MS` | `300000` | TTL for cached contact and call record lookups used to enrich delivery rows. |
+| `DELIVERY_TASK_POLL_MS` | `5000` | How often a live delivery task is re-read from `CCaaS_GetDeliveryTasks`. |
+| `DELIVERY_TASK_RETENTION_MS` | `1800000` | How long a finished task stays in the watch list. |
+| `CALL_STATE_TTL_MS` | `3600000` | How long a finished call stays in the in-memory call state before it is pruned. |
+| `RECENT_EVENT_LIMIT` | `100` | Size of the recent events and recent calls lists. |
 
 ### Consent Center
 
@@ -529,6 +640,9 @@ The monitor is optimized for repeated test operations:
 - voice consent popovers for opt-in, opt-out, and removal
 - random address generation for one contact or all contacts
 - setup gate when required configuration is missing
+- delivery task panel with retry counters, chaining breadcrumb, and SIP badges
+- outcome assertion matrix with a JSON export for test reports
+- Suspend / Resume / Cancel controls for the selected engagement config
 
 ```mermaid
 stateDiagram-v2
@@ -548,7 +662,7 @@ using the configured `DATAVERSE_CONTACT_FIELD_PREFIX`.
 | Logical name pattern | Meaning |
 | --- | --- |
 | `<prefix>_ccsim_enabled` | Whether this contact should be used by the simulator. |
-| `<prefix>_ccsim_reachabilitystatus` | Reachability behavior such as reachable, busy, no answer, voicemail, or disabled. |
+| `<prefix>_ccsim_reachabilitystatus` | Reachability behavior. See [Simulated Behaviors And Expected Outcomes](#simulated-behaviors-and-expected-outcomes). |
 | `<prefix>_ccsim_scenario` | Scenario name used for playback behavior. |
 | `<prefix>_ccsim_lastcallresult` | Last simulator call result written when an incoming call is handled. |
 | `<prefix>_ccsim_lastcallat` | Last simulator call timestamp. |
@@ -567,6 +681,14 @@ msdynmkt_contactpointconsent4
 | `GET /api/setup` | none | Safe setup diagnostics for the setup gate. |
 | `GET /api/status` | monitor key | App status, active calls, recent events, and config status. |
 | `GET /api/contacts` | monitor key | Contact list from Dataverse or sample data. |
+| `GET /api/proactive-engagement/configs` | monitor key | Proactive engagement configurations. |
+| `GET /api/proactive-engagement/deliveries` | monitor key | Delivery rows plus correlated timelines. Accepts `configId` and `createdSince`. |
+| `POST /api/proactive-engagement/deliveries` | monitor key | Start an experiment for the selected config and contacts. |
+| `DELETE /api/proactive-engagement/deliveries` | monitor key | Delete proactive delivery rows from Dataverse. |
+| `GET /api/proactive-engagement/delivery-tasks` | monitor key | Tracked delivery tasks, refreshed from `CCaaS_GetDeliveryTasks`. |
+| `POST /api/proactive-engagement/delivery-tasks` | monitor key | Track a delivery task by id. |
+| `DELETE /api/proactive-engagement/delivery-tasks` | monitor key | Cancel a task, or drop it from the watch list with `cancel=false`. |
+| `POST /api/proactive-engagement/operations` | monitor key | `Suspend`, `Resume` or `Cancel` via `CCaaS_CreateOperation`. |
 | `PATCH /api/contacts/:contactId/simulator-status` | monitor key | Update enabled, reachability, scenario, or last-call fields. |
 | `GET /api/scenarios` | monitor key | Scenario definitions. |
 | `PUT /api/scenarios` | monitor key | Persist edited scenario definitions to `SCENARIOS_PATH`. |
@@ -577,6 +699,7 @@ msdynmkt_contactpointconsent4
 | `POST /api/incomingCall` | optional webhook secret | Event Grid incoming call endpoint. |
 | `POST /api/callbacks` | optional webhook secret | ACS Call Automation callback endpoint. |
 | `GET /api/media/voicemail-tone/wav` | none | Generated voicemail tone WAV. |
+| `GET /api/media/tone/:kind/wav` | none | Generated tone WAV. `kind` is `voicemail`, `sit`, or `fax`. |
 
 ## Development
 
@@ -627,6 +750,36 @@ empty, the app falls back to sample contacts.
 </details>
 
 <details>
+<summary>The Delivery Tasks panel shows a 403</summary>
+
+`CCaaS_GetDeliveryTasks` requires the Omnichannel agent or Omnichannel
+supervisor role. Assign one of those roles to the Dataverse application user
+configured through `DATAVERSE_CLIENT_ID`.
+
+</details>
+
+<details>
+<summary>No delivery task ids appear after starting an experiment</summary>
+
+Only `CCaaS_CreateProactiveDelivery` returns `DeliveryTaskId`. If the
+environment does not expose it, the app falls back to
+`CCaaS_CreateProactiveVoiceDelivery`, logs
+`Ccaas.CreateProactiveDelivery.Unavailable` in the event stream, and shows a
+"legacy API, no task tracking" badge on the experiment result. Track the task id
+manually from the Dataverse row if you need the panel in that environment.
+
+</details>
+
+<details>
+<summary>A "no answer" contact is reported as CallFailed</summary>
+
+That is correct behavior, not a bug. Letting a call ring out produces a SIP
+timeout (408/480), which Dynamics 365 classifies as `CallFailed`. Use the
+`decline` status to produce `NoAnswer` (603).
+
+</details>
+
+<details>
 <summary>Busy status still answers the call</summary>
 
 The busy behavior should call `rejectCall` with the `Busy` reason. Check the
@@ -639,6 +792,12 @@ number matches the incoming call target and that the contact status was saved.
 
 - [Configure proactive engagement in Dynamics 365 Contact Center](https://learn.microsoft.com/en-us/dynamics365/contact-center/administer/configure-proactive-engagement?tabs=voice)
 - [Dial modes for proactive engagement](https://learn.microsoft.com/en-us/dynamics365/contact-center/administer/proactive-engagement-dial-modes)
+- [Outcomes for proactive engagement (SIP result mapping)](https://learn.microsoft.com/en-us/dynamics365/contact-center/administer/proactive-engagement-outcomes)
+- [Use CCaaS_CreateProactiveDelivery API](https://learn.microsoft.com/en-us/dynamics365/contact-center/extend/api/ccaas_createproactivedelivery)
+- [Use CCaaS_GetDeliveryTasks API](https://learn.microsoft.com/en-us/dynamics365/contact-center/extend/api/ccaas_getdeliverytasks)
+- [Use CCaaS_CancelDeliveryTask API](https://learn.microsoft.com/en-us/dynamics365/contact-center/extend/api/ccaas_canceldeliverytask)
+- [Use CCaaS_CreateOperation API](https://learn.microsoft.com/en-us/dynamics365/contact-center/extend/api/ccaas_createoperation)
+- [Use proactive engagement tables for reporting](https://learn.microsoft.com/en-us/dynamics365/contact-center/extend/proactive-engagement-tables)
 - [Microsoft Dev Tunnels](https://learn.microsoft.com/en-us/azure/developer/dev-tunnels/)
 - [Dev Tunnels command-line reference](https://learn.microsoft.com/en-us/azure/developer/dev-tunnels/cli-commands)
 - [Azure Communication Services Call Automation](https://learn.microsoft.com/en-us/azure/communication-services/concepts/call-automation/call-automation)

@@ -1,7 +1,10 @@
 import {
+  BanIcon,
   CheckIcon,
   ChevronsUpDownIcon,
+  PauseIcon,
   PhoneCallIcon,
+  PlayIcon,
   RefreshCwIcon,
   SearchIcon,
   Trash2Icon,
@@ -32,11 +35,16 @@ import type {
   ActiveCall,
   CallEvent,
   Contact,
+  DeliveryTaskOperation,
+  DeliveryTimeline,
   ProactiveDelivery,
   ProactiveEngagementConfig,
   StartProactiveExperimentResult,
+  TrackedDeliveryTask,
 } from "../types"
 import { ActiveCallsTable } from "./active-calls-table"
+import { AssertionMatrix } from "./assertion-matrix"
+import { DeliveryTaskPanel } from "./delivery-task-panel"
 import { EventStream } from "./event-stream"
 import { Section } from "./section"
 import { SensitiveValue } from "./sensitive-value"
@@ -46,38 +54,66 @@ export function ProactiveExperimentTab({
   configs,
   contacts,
   deliveries,
+  timelines,
+  deliveryTasks,
   activeCalls,
   events,
   isConfigsLoading,
   isContactsLoading,
   isDeliveriesLoading,
+  isDeliveryTasksLoading,
   isStarting,
   isDeleting,
+  isTrackingTask,
+  isCancellingTask,
+  isRunningOperation,
   startError,
   deleteError,
+  deliveryTasksError,
+  trackTaskError,
+  cancelTaskError,
+  operationError,
   lastResult,
   revealSensitive,
   onStart,
   onRefreshDeliveries,
   onDeleteDeliveries,
+  onTrackTask,
+  onCancelTask,
+  onUntrackTask,
+  onOperation,
 }: {
   configs: ProactiveEngagementConfig[]
   contacts: Contact[]
   deliveries: ProactiveDelivery[]
+  timelines: DeliveryTimeline[]
+  deliveryTasks: TrackedDeliveryTask[]
   activeCalls: ActiveCall[]
   events: CallEvent[]
   isConfigsLoading: boolean
   isContactsLoading: boolean
   isDeliveriesLoading: boolean
+  isDeliveryTasksLoading: boolean
   isStarting: boolean
   isDeleting: boolean
+  isTrackingTask: boolean
+  isCancellingTask: boolean
+  isRunningOperation: boolean
   startError: unknown
   deleteError: unknown
+  deliveryTasksError: Error | null
+  trackTaskError: Error | null
+  cancelTaskError: Error | null
+  operationError: Error | null
   lastResult: StartProactiveExperimentResult | null
   revealSensitive: boolean
   onStart: (input: { configId: string; contactIds: string[] }) => void
   onRefreshDeliveries: () => void
   onDeleteDeliveries: () => void
+  onTrackTask: (deliveryTaskId: string) => void
+  onCancelTask: (deliveryTaskId: string) => void
+  onUntrackTask: (deliveryTaskId: string) => void
+  onOperation: (operation: DeliveryTaskOperation, configId: string) => void
 }) {
   const [configId, setConfigId] = React.useState("")
   const [selectedContactIds, setSelectedContactIds] = React.useState<string[]>(
@@ -169,20 +205,44 @@ export function ProactiveExperimentTab({
 
           <div className="flex flex-col gap-3 border-t pt-4 sm:flex-row sm:items-center sm:justify-between">
             <ExperimentResult result={lastResult} />
-            <Button
-              type="button"
-              onClick={start}
-              disabled={!canStart}
-              className="sm:ml-auto"
-            >
-              <PhoneCallIcon />
-              {isStarting ? "Starting" : "Start experiment"}
-            </Button>
+            <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
+              <DialerControls
+                configId={configId}
+                disabled={!configId || isRunningOperation}
+                onOperation={onOperation}
+              />
+              <Button type="button" onClick={start} disabled={!canStart}>
+                <PhoneCallIcon />
+                {isStarting ? "Starting" : "Start experiment"}
+              </Button>
+            </div>
           </div>
 
           {startError ? <InlineError error={startError} /> : null}
+          {operationError ? <InlineError error={operationError} /> : null}
         </div>
       </Section>
+
+      <AssertionMatrix
+        tasks={deliveryTasks}
+        timelines={timelines}
+        revealSensitive={revealSensitive}
+      />
+
+      <DeliveryTaskPanel
+        tasks={deliveryTasks}
+        isLoading={isDeliveryTasksLoading}
+        error={deliveryTasksError}
+        trackError={trackTaskError}
+        cancelError={cancelTaskError}
+        isTracking={isTrackingTask}
+        isCancelling={isCancellingTask}
+        taskTrackingAvailable={lastResult?.taskTrackingAvailable ?? null}
+        revealSensitive={revealSensitive}
+        onTrack={onTrackTask}
+        onCancel={onCancelTask}
+        onUntrack={onUntrackTask}
+      />
 
       <DeliveryTable
         deliveries={deliveries}
@@ -196,6 +256,67 @@ export function ProactiveExperimentTab({
 
       <ActiveCallsTable calls={activeCalls} revealSensitive={revealSensitive} />
       <EventStream events={events} revealSensitive={revealSensitive} />
+    </div>
+  )
+}
+
+/**
+ * CCaaS_CreateOperation at the configuration level. Suspend stops the dialer
+ * mid-run, which is how pacing and resume behavior get tested.
+ */
+function DialerControls({
+  configId,
+  disabled,
+  onOperation,
+}: {
+  configId: string
+  disabled: boolean
+  onOperation: (operation: DeliveryTaskOperation, configId: string) => void
+}) {
+  const run = (operation: DeliveryTaskOperation) => {
+    if (
+      operation === "Cancel" &&
+      !window.confirm(
+        "Cancel every queued delivery for this proactive engagement config?"
+      )
+    ) {
+      return
+    }
+    onOperation(operation, configId)
+  }
+
+  return (
+    <div className="flex items-center gap-1">
+      <Button
+        type="button"
+        variant="outline"
+        disabled={disabled}
+        onClick={() => run("Suspend")}
+        title="Suspend this proactive engagement config"
+      >
+        <PauseIcon />
+        Suspend
+      </Button>
+      <Button
+        type="button"
+        variant="outline"
+        disabled={disabled}
+        onClick={() => run("Resume")}
+        title="Resume this proactive engagement config"
+      >
+        <PlayIcon />
+        Resume
+      </Button>
+      <Button
+        type="button"
+        variant="outline"
+        disabled={disabled}
+        onClick={() => run("Cancel")}
+        title="Cancel queued deliveries for this proactive engagement config"
+      >
+        <BanIcon />
+        Cancel
+      </Button>
     </div>
   )
 }
@@ -528,6 +649,10 @@ function ExperimentResult({
     )
   }
 
+  const trackedTasks = result.created.filter(
+    (entry) => entry.deliveryTaskId
+  ).length
+
   return (
     <div className="flex flex-wrap items-center gap-2 text-sm">
       <Badge variant="outline">{result.requested} requested</Badge>
@@ -537,6 +662,23 @@ function ExperimentResult({
       {result.failed.length ? (
         <Badge variant="destructive">{result.failed.length} failed</Badge>
       ) : null}
+      {trackedTasks ? (
+        <Badge variant="outline">{trackedTasks} tasks tracked</Badge>
+      ) : null}
+      {result.created.length && !result.taskTrackingAvailable ? (
+        <Badge
+          variant="outline"
+          className="border-warning/35 bg-warning/10 text-warning"
+        >
+          legacy API, no task tracking
+        </Badge>
+      ) : null}
+      <span
+        className="font-mono text-xs text-muted-foreground"
+        title="RequestId sent to CCaaS, for finding this run in Dataverse"
+      >
+        {result.requestId.slice(0, 8)}
+      </span>
     </div>
   )
 }

@@ -1,3 +1,5 @@
+import { timingSafeEqual } from "node:crypto"
+
 import { getRequestHeader } from "@tanstack/react-start/server"
 
 import { getSettings } from "./config.server"
@@ -67,9 +69,16 @@ export function requireWebhookAccess(request: Request): void {
   throw new HttpError(401, "Webhook access requires a valid shared secret.")
 }
 
+/** Constant-time compare so a wrong key cannot be found byte by byte. */
 function matchesToken(
   provided: string | null | undefined,
   expected: string | null
 ): boolean {
-  return Boolean(expected && provided && provided === expected)
+  if (!expected || !provided) return false
+
+  const providedBytes = Buffer.from(provided, "utf8")
+  const expectedBytes = Buffer.from(expected, "utf8")
+  if (providedBytes.length !== expectedBytes.length) return false
+
+  return timingSafeEqual(providedBytes, expectedBytes)
 }

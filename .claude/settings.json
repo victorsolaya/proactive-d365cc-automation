@@ -1,0 +1,22 @@
+{
+  "permissions": {
+    "allow": [
+      "PowerShell(pnpm typecheck 2>&1)",
+      "PowerShell(\\(Get-Command node -ErrorAction SilentlyContinue\\).Source; \\(Get-Command npm -ErrorAction SilentlyContinue\\).Source; \\(Get-Command npx -ErrorAction SilentlyContinue\\).Source; \\(Get-Command corepack -ErrorAction SilentlyContinue\\).Source)",
+      "PowerShell(node --version)",
+      "PowerShell(corepack --version)",
+      "PowerShell(corepack pnpm install 2>&1)",
+      "PowerShell(corepack pnpm typecheck 2>&1)",
+      "PowerShell(corepack pnpm test 2>&1)",
+      "PowerShell(corepack pnpm lint 2>&1)",
+      "PowerShell(corepack pnpm build 2>&1)",
+      "PowerShell(Move-Item \"src\\\\server\\\\simulator\\\\outcomes.server.ts\" \"src\\\\features\\\\simulator\\\\outcomes.ts\")",
+      "PowerShell(if \\($?\\) { \"moved\" })",
+      "PowerShell(corepack pnpm vitest run src/server/simulator/ccaas.server.test.ts 2>&1)",
+      "PowerShell(corepack pnpm format 2>&1)",
+      "PowerShell(\\(Get-Command docker -ErrorAction SilentlyContinue\\).Source; git status --short | Measure-Object -Line; git log --oneline -1)",
+      "PowerShell(\"---untracked---\")",
+      "PowerShell(\"---\")"
+    ]
+  }
+}

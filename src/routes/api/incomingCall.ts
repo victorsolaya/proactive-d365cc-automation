@@ -2,7 +2,10 @@ import { createFileRoute } from "@tanstack/react-router"
 
 import { requireWebhookAccess } from "@/server/simulator/security.server"
 import { handleIncomingCallPayload } from "@/server/simulator/service.server"
-import { jsonError } from "@/server/simulator/web-response.server"
+import {
+  jsonError,
+  readWebhookJson,
+} from "@/server/simulator/web-response.server"
 
 export const Route = createFileRoute("/api/incomingCall")({
   server: {
@@ -10,7 +13,7 @@ export const Route = createFileRoute("/api/incomingCall")({
       POST: async ({ request }) => {
         try {
           requireWebhookAccess(request)
-          return handleIncomingCallPayload(await request.json())
+          return handleIncomingCallPayload(await readWebhookJson(request))
         } catch (error) {
           return jsonError(error)
         }

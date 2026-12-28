@@ -25,17 +25,19 @@ import {
   normalizePhone,
 } from "./config.server"
 import type { Settings } from "./config.server"
+import {
+  booleanOrNull,
+  cleanGuid,
+  entitySetName,
+  guidOrNull,
+  numberOrNull,
+  odataString,
+  requestDataverse,
+  stringOrNull,
+} from "./dataverse-client.server"
 
-type TokenCache = {
-  token: string
-  expiresAt: number
-}
-
-let tokenCache: TokenCache | null = null
 let purposeNavigationPropertyCache: string | null = null
 let consentPurposeCache: { key: string; id: string } | null = null
-let proactiveDeliveryEntitySetCache: string | null = null
-const entitySetNameCache = new Map<string, string>()
 
 const consentEntitySet = "msdynmkt_contactpointconsent4s"
 const voiceContactPointType = 534120003
@@ -55,6 +57,7 @@ const proactiveDeliverySelectFields = [
   "msdyn_delivery_id",
   "msdyn_tracking_id",
   "msdyn_call_id",
+  "msdyn_proactive_engagement_config_id",
   "msdyn_channel",
   "msdyn_dialmode_type",
   "msdyn_to_address",
@@ -320,58 +323,51 @@ export async function listProactiveEngagementConfigs(): Promise<
     .filter((config) => config.id)
 }
 
-export async function createProactiveVoiceDelivery({
-  configId,
-  contactId,
-  phoneNumber,
-  inputAttributes = {},
-  windows,
-}: {
-  configId: string
-  contactId: string
-  phoneNumber: string
-  inputAttributes?: Record<string, unknown>
-  windows?: Array<{ Start: string; End: string }>
-}): Promise<{ DeliveryId?: string }> {
-  const settings = getSettings()
-  if (!dataverseConfigured(settings)) {
-    throw new Error("Dataverse is not configured.")
-  }
-
-  const payload: Record<string, unknown> = {
-    ApiVersion: "1.0",
-    ProactiveEngagementConfigId: cleanGuid(configId),
-    DestinationPhoneNumber: phoneNumber,
-    ContactId: cleanGuid(contactId),
-    InputAttributes: JSON.stringify(inputAttributes),
-  }
-
-  if (windows?.length) payload.Windows = windows
-
-  return requestDataverse<{ DeliveryId?: string }>(
-    "POST",
-    "/api/data/v9.2/CCaaS_CreateProactiveVoiceDelivery",
-    payload
-  )
+export type ProactiveDeliveryQuery = {
+  top?: number
+  /** Restricts the list to one proactive engagement configuration. */
+  configId?: string | null
+  /** ISO timestamp; keeps older runs from a previous test out of the view. */
+  createdSince?: string | null
 }
 
 export async function listRecentProactiveDeliveries(
-  top = 25
+  query: ProactiveDeliveryQuery = {}
 ): Promise<ProactiveDelivery[]> {
   const settings = getSettings()
   if (!dataverseConfigured(settings)) return []
 
   const deliveryEntitySetName = await proactiveDeliveryEntitySetName()
   const select = proactiveDeliverySelectFields.join(",")
+  const filter = proactiveDeliveryFilter(query)
+  const filterSegment = filter ? `&$filter=${encodeURIComponent(filter)}` : ""
   const response = await requestDataverse<{
     value?: Array<Record<string, unknown>>
   }>(
     "GET",
-    `/api/data/v9.2/${deliveryEntitySetName}?$select=${select}&$orderby=createdon desc&$top=${top}`
+    `/api/data/v9.2/${deliveryEntitySetName}?$select=${select}${filterSegment}&$orderby=createdon desc&$top=${query.top ?? 25}`
   )
 
   const deliveries = (response.value ?? []).map(proactiveDeliveryFromDataverse)
-  return Promise.all(deliveries.map(enrichProactiveDelivery))
+  return enrichProactiveDeliveries(deliveries)
+}
+
+function proactiveDeliveryFilter(query: ProactiveDeliveryQuery): string {
+  const clauses: string[] = []
+
+  const configId = query.configId?.trim()
+  if (configId) {
+    clauses.push(
+      `msdyn_proactive_engagement_config_id eq '${odataString(cleanGuid(configId))}'`
+    )
+  }
+
+  const createdSince = query.createdSince?.trim()
+  if (createdSince && !Number.isNaN(Date.parse(createdSince))) {
+    clauses.push(`createdon ge ${new Date(createdSince).toISOString()}`)
+  }
+
+  return clauses.join(" and ")
 }
 
 export async function deleteProactiveDelivery(
@@ -430,79 +426,8 @@ export async function deleteRecentProactiveDeliveries(): Promise<DeleteProactive
   return { deleted, failed }
 }
 
-async function requestDataverse<T>(
-  method: string,
-  path: string,
-  jsonPayload?: Record<string, unknown>,
-  extraHeaders: Record<string, string> = {}
-): Promise<T> {
-  const settings = getSettings()
-  const baseUrl = settings.dataverseUrl?.replace(/\/+$/, "")
-  if (!baseUrl) throw new Error("Dataverse URL is not configured.")
-
-  const response = await fetch(
-    path.startsWith("http") ? path : `${baseUrl}${path}`,
-    {
-      method,
-      headers: {
-        Authorization: `Bearer ${await token()}`,
-        Accept: "application/json",
-        "OData-MaxVersion": "4.0",
-        "OData-Version": "4.0",
-        ...(jsonPayload ? { "Content-Type": "application/json" } : {}),
-        ...extraHeaders,
-      },
-      body: jsonPayload ? JSON.stringify(jsonPayload) : undefined,
-    }
-  )
-
-  if (!response.ok) {
-    const detail = await dataverseErrorDetail(response)
-    throw new Error(
-      `Dataverse request failed: ${response.status} ${response.statusText}${detail ? ` - ${detail}` : ""}`
-    )
-  }
-  if (response.status === 204) return {} as T
-  return (await response.json()) as T
-}
-
-async function dataverseErrorDetail(response: Response): Promise<string> {
-  try {
-    const payload = (await response.json()) as Record<string, unknown>
-    const error =
-      payload.error && typeof payload.error === "object"
-        ? (payload.error as Record<string, unknown>)
-        : null
-    return String(error?.message ?? payload.message ?? "")
-  } catch {
-    return ""
-  }
-}
-
-async function proactiveDeliveryEntitySetName(): Promise<string> {
-  if (proactiveDeliveryEntitySetCache) return proactiveDeliveryEntitySetCache
-
-  proactiveDeliveryEntitySetCache = await entitySetName(
-    "msdyn_proactive_delivery",
-    "msdyn_proactive_deliveries"
-  )
-  return proactiveDeliveryEntitySetCache
-}
-
-async function entitySetName(
-  logicalName: string,
-  fallback: string
-): Promise<string> {
-  const cached = entitySetNameCache.get(logicalName)
-  if (cached) return cached
-
-  const response = await requestDataverse<{ EntitySetName?: string }>(
-    "GET",
-    `/api/data/v9.2/EntityDefinitions(LogicalName='${logicalName}')?$select=EntitySetName`
-  )
-  const resolved = response.EntitySetName || fallback
-  entitySetNameCache.set(logicalName, resolved)
-  return resolved
+export async function proactiveDeliveryEntitySetName(): Promise<string> {
+  return entitySetName("msdyn_proactive_delivery", "msdyn_proactive_deliveries")
 }
 
 async function contactById(contactId: string): Promise<Contact | null> {
@@ -700,42 +625,6 @@ async function purposeNavigationProperty(): Promise<string> {
   return purposeNavigationPropertyCache
 }
 
-async function token(): Promise<string> {
-  if (tokenCache && tokenCache.expiresAt > Date.now() + 60_000)
-    return tokenCache.token
-
-  const settings = getSettings()
-  const tokenUrl = `https://login.microsoftonline.com/${settings.dataverseTenantId}/oauth2/v2.0/token`
-  const body = new URLSearchParams({
-    client_id: settings.dataverseClientId ?? "",
-    client_secret: settings.dataverseClientSecret ?? "",
-    grant_type: "client_credentials",
-    scope: `${settings.dataverseUrl?.replace(/\/+$/, "")}/.default`,
-  })
-
-  const response = await fetch(tokenUrl, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body,
-  })
-
-  if (!response.ok) {
-    throw new Error(
-      `Dataverse token request failed: ${response.status} ${response.statusText}`
-    )
-  }
-
-  const payload = (await response.json()) as {
-    access_token: string
-    expires_in?: number
-  }
-  tokenCache = {
-    token: payload.access_token,
-    expiresAt: Date.now() + (payload.expires_in ?? 3600) * 1000,
-  }
-  return tokenCache.token
-}
-
 function sampleContacts(settings: Settings): Contact[] {
   try {
     const payload = JSON.parse(
@@ -814,6 +703,9 @@ function proactiveDeliveryFromDataverse(
     delivery_id: stringOrNull(item.msdyn_delivery_id),
     tracking_id: stringOrNull(item.msdyn_tracking_id),
     call_id: stringOrNull(item.msdyn_call_id),
+    proactive_engagement_config_id: stringOrNull(
+      item.msdyn_proactive_engagement_config_id
+    ),
     channel: stringOrNull(item.msdyn_channel),
     dial_mode_type: stringOrNull(item.msdyn_dialmode_type),
     to_address: stringOrNull(item.msdyn_to_address),
@@ -843,100 +735,207 @@ function proactiveDeliveryFromDataverse(
   }
 }
 
-async function enrichProactiveDelivery(
-  delivery: ProactiveDelivery
-): Promise<ProactiveDelivery> {
-  const [contactRecord, callRecord] = await Promise.all([
-    resolveContactRecord(delivery.contact_id),
-    resolveCallRecord(delivery.call_id),
+type RecordCandidate = {
+  entityLogicalName: string
+  entitySetFallback: string
+  primaryKey: string
+  select: string
+  displayFields: string[]
+  defaultDisplayName: string
+}
+
+const contactCandidate: RecordCandidate = {
+  entityLogicalName: "contact",
+  entitySetFallback: "contacts",
+  primaryKey: "contactid",
+  select: "contactid,fullname",
+  displayFields: ["fullname"],
+  defaultDisplayName: "Contact",
+}
+
+/**
+ * msdyn_call_id can point at any of these, so they are probed in order. Each
+ * probe is one batched query for every unresolved id, not one per delivery.
+ */
+const callRecordCandidates: RecordCandidate[] = [
+  {
+    entityLogicalName: "phonecall",
+    entitySetFallback: "phonecalls",
+    primaryKey: "activityid",
+    select: "activityid,subject",
+    displayFields: ["subject"],
+    defaultDisplayName: "Phone call",
+  },
+  {
+    entityLogicalName: "msdyn_ocliveworkitem",
+    entitySetFallback: "msdyn_ocliveworkitems",
+    primaryKey: "msdyn_ocliveworkitemid",
+    select: "msdyn_ocliveworkitemid,msdyn_title,msdyn_name",
+    displayFields: ["msdyn_title", "msdyn_name"],
+    defaultDisplayName: "Conversation work item",
+  },
+  {
+    entityLogicalName: "msdyn_ocsession",
+    entitySetFallback: "msdyn_ocsessions",
+    primaryKey: "msdyn_ocsessionid",
+    select: "msdyn_ocsessionid,msdyn_name",
+    displayFields: ["msdyn_name"],
+    defaultDisplayName: "Omnichannel session",
+  },
+]
+
+const recordLinkGuidsPerQuery = 20
+
+type RecordLinkCacheEntry = {
+  link: DataverseRecordLink | null
+  expiresAt: number
+}
+
+/**
+ * Contact names and call subjects do not change during a test session, so
+ * resolved links - including confirmed misses - are cached with a TTL. Without
+ * this every 3-second refresh re-resolved every visible delivery row.
+ */
+const recordLinkCache = new Map<string, RecordLinkCacheEntry>()
+
+export function resetRecordLinkCache(): void {
+  recordLinkCache.clear()
+}
+
+async function enrichProactiveDeliveries(
+  deliveries: ProactiveDelivery[]
+): Promise<ProactiveDelivery[]> {
+  const [contactLinks, callLinks] = await Promise.all([
+    resolveContactLinks(deliveries.map((delivery) => delivery.contact_id)),
+    resolveCallLinks(deliveries.map((delivery) => delivery.call_id)),
   ])
 
-  return {
+  return deliveries.map((delivery) => ({
     ...delivery,
-    contact_record: contactRecord,
-    call_record: callRecord,
-  }
+    contact_record: linkFor(contactLinks, delivery.contact_id),
+    call_record: linkFor(callLinks, delivery.call_id),
+  }))
 }
 
-async function resolveContactRecord(
+function linkFor(
+  links: Map<string, DataverseRecordLink>,
   id: string | null
-): Promise<DataverseRecordLink | null> {
+): DataverseRecordLink | null {
   const guid = guidOrNull(id)
-  if (!guid) return null
-
-  try {
-    const contact = await requestDataverse<Record<string, unknown>>(
-      "GET",
-      `/api/data/v9.2/contacts(${guid})?$select=contactid,fullname`
-    )
-    return dataverseRecordLink(
-      "contact",
-      guid,
-      stringOrNull(contact.fullname) ?? "Contact"
-    )
-  } catch {
-    return null
-  }
+  return guid ? (links.get(guid.toLowerCase()) ?? null) : null
 }
 
-async function resolveCallRecord(
-  id: string | null
-): Promise<DataverseRecordLink | null> {
-  const guid = guidOrNull(id)
-  if (!guid) return null
-
-  return (
-    (await resolveRecordCandidate(guid, {
-      entityLogicalName: "phonecall",
-      entitySetFallback: "phonecalls",
-      select: "activityid,subject",
-      displayFields: ["subject"],
-      defaultDisplayName: "Phone call",
-    })) ??
-    (await resolveRecordCandidate(guid, {
-      entityLogicalName: "msdyn_ocliveworkitem",
-      entitySetFallback: "msdyn_ocliveworkitems",
-      select: "msdyn_ocliveworkitemid,msdyn_title,msdyn_name",
-      displayFields: ["msdyn_title", "msdyn_name"],
-      defaultDisplayName: "Conversation work item",
-    })) ??
-    (await resolveRecordCandidate(guid, {
-      entityLogicalName: "msdyn_ocsession",
-      entitySetFallback: "msdyn_ocsessions",
-      select: "msdyn_ocsessionid,msdyn_name",
-      displayFields: ["msdyn_name"],
-      defaultDisplayName: "Omnichannel session",
-    }))
-  )
+async function resolveContactLinks(
+  ids: Array<string | null>
+): Promise<Map<string, DataverseRecordLink>> {
+  const resolved = new Map<string, DataverseRecordLink>()
+  const pending = unresolvedGuids(ids, contactCandidate, resolved)
+  if (pending.length) {
+    await resolveCandidateBatch(contactCandidate, pending, resolved)
+  }
+  return resolved
 }
 
-async function resolveRecordCandidate(
-  guid: string,
-  candidate: {
-    entityLogicalName: string
-    entitySetFallback: string
-    select: string
-    displayFields: string[]
-    defaultDisplayName: string
+async function resolveCallLinks(
+  ids: Array<string | null>
+): Promise<Map<string, DataverseRecordLink>> {
+  const resolved = new Map<string, DataverseRecordLink>()
+
+  for (const candidate of callRecordCandidates) {
+    const pending = unresolvedGuids(ids, candidate, resolved)
+    if (!pending.length) continue
+    await resolveCandidateBatch(candidate, pending, resolved)
   }
-): Promise<DataverseRecordLink | null> {
+
+  return resolved
+}
+
+/**
+ * Reads the cache for every id and returns the ones still needing a query.
+ * Cached hits are written straight into resolved.
+ */
+function unresolvedGuids(
+  ids: Array<string | null>,
+  candidate: RecordCandidate,
+  resolved: Map<string, DataverseRecordLink>
+): string[] {
+  const now = Date.now()
+  const pending = new Set<string>()
+
+  for (const id of ids) {
+    const guid = guidOrNull(id)?.toLowerCase()
+    if (!guid || resolved.has(guid)) continue
+
+    const cached = recordLinkCache.get(`${candidate.entityLogicalName}:${guid}`)
+    if (cached && cached.expiresAt > now) {
+      if (cached.link) resolved.set(guid, cached.link)
+      continue
+    }
+    pending.add(guid)
+  }
+
+  return Array.from(pending)
+}
+
+async function resolveCandidateBatch(
+  candidate: RecordCandidate,
+  guids: string[],
+  resolved: Map<string, DataverseRecordLink>
+): Promise<void> {
+  const { dataverseCacheTtlMs } = getSettings()
+  const expiresAt = Date.now() + dataverseCacheTtlMs
+
   try {
     const setName = await entitySetName(
       candidate.entityLogicalName,
       candidate.entitySetFallback
     )
-    const row = await requestDataverse<Record<string, unknown>>(
-      "GET",
-      `/api/data/v9.2/${setName}(${guid})?$select=${candidate.select}`
-    )
-    const displayName =
-      candidate.displayFields
-        .map((field) => stringOrNull(row[field]))
-        .find(Boolean) ?? candidate.defaultDisplayName
-    return dataverseRecordLink(candidate.entityLogicalName, guid, displayName)
+
+    for (const chunk of chunked(guids, recordLinkGuidsPerQuery)) {
+      const filter = chunk
+        .map((guid) => `${candidate.primaryKey} eq ${guid}`)
+        .join(" or ")
+      const response = await requestDataverse<{
+        value?: Array<Record<string, unknown>>
+      }>(
+        "GET",
+        `/api/data/v9.2/${setName}?$select=${candidate.select}&$filter=${encodeURIComponent(filter)}`
+      )
+
+      for (const row of response.value ?? []) {
+        const guid = guidOrNull(stringOrNull(row[candidate.primaryKey]))
+        if (!guid) continue
+        const displayName =
+          candidate.displayFields
+            .map((field) => stringOrNull(row[field]))
+            .find(Boolean) ?? candidate.defaultDisplayName
+        const link = dataverseRecordLink(
+          candidate.entityLogicalName,
+          guid,
+          displayName
+        )
+        resolved.set(guid.toLowerCase(), link)
+      }
+
+      // Ids the query did not return are confirmed misses for this entity.
+      for (const guid of chunk) {
+        recordLinkCache.set(`${candidate.entityLogicalName}:${guid}`, {
+          link: resolved.get(guid) ?? null,
+          expiresAt,
+        })
+      }
+    }
   } catch {
-    return null
+    // A table the environment does not expose must not break the delivery list.
   }
+}
+
+function chunked<T>(items: T[], size: number): T[][] {
+  const chunks: T[][] = []
+  for (let index = 0; index < items.length; index += size) {
+    chunks.push(items.slice(index, index + size))
+  }
+  return chunks
 }
 
 function dataverseRecordLink(
@@ -1110,18 +1109,6 @@ function reachabilityOrUnknown(value: unknown): ReachabilityStatus {
     : "unknown"
 }
 
-function stringOrNull(value: unknown): string | null {
-  return typeof value === "string" ? value : null
-}
-
-function numberOrNull(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null
-}
-
-function booleanOrNull(value: unknown): boolean | null {
-  return typeof value === "boolean" ? value : null
-}
-
 function consentValueOrUnknown(value: unknown): ContactConsent["value"] {
   if (typeof value === "string") {
     if (["not_set", "opted_in", "opted_out"].includes(value)) {
@@ -1131,24 +1118,6 @@ function consentValueOrUnknown(value: unknown): ContactConsent["value"] {
   }
   if (typeof value === "number") return consentValuesByCode[value] ?? "unknown"
   return "unknown"
-}
-
-function cleanGuid(value: string): string {
-  return value.replace(/[{}]/g, "")
-}
-
-function guidOrNull(value: string | null): string | null {
-  if (!value) return null
-  const clean = cleanGuid(value)
-  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
-    clean
-  )
-    ? clean
-    : null
-}
-
-function odataString(value: string): string {
-  return value.replaceAll("'", "''")
 }
 
 function errorMessage(error: unknown): string {

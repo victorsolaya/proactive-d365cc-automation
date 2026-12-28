@@ -4,6 +4,9 @@ import type {
   ActiveCall,
   AppStatus,
   CallEvent,
+  CallState,
+  CancelDeliveryTaskResult,
+  Contact,
   ContactAddressBatchResult,
   ContactAddressResult,
   ContactConsentPatch,
@@ -11,17 +14,27 @@ import type {
   DeleteProactiveDeliveriesResult,
   ContactStatusPatch,
   DeliveryCorrelation,
+  DeliveryTaskOperationResult,
   DeliveryTimeline,
   PatchStatusResult,
+  ProactiveDeliveriesPayload,
   ProactiveDelivery,
   ProactiveEngagementConfig,
   StartProactiveExperimentResult,
   ReachabilityStatus,
   Scenario,
   SetupStatus,
+  TrackedDeliveryTask,
 } from "@/features/simulator/types"
 
 import { answerCall, hangUp, playText, rejectIncomingCall } from "./acs.server"
+import type { PlaybackOverride } from "./acs.server"
+import {
+  cancelDeliveryTask,
+  createOperation,
+  createProactiveDelivery,
+  createProactiveVoiceDelivery,
+} from "./ccaas.server"
 import {
   acsConfigured,
   callbackUrl,
@@ -31,9 +44,9 @@ import {
   getSettings,
   normalizePhone,
 } from "./config.server"
+import { DataverseHttpError } from "./dataverse-client.server"
 import {
   contactByPhoneNumber,
-  createProactiveVoiceDelivery,
   deleteRecentProactiveDeliveries,
   listContacts,
   listProactiveEngagementConfigs,
@@ -44,6 +57,14 @@ import {
   removeContactConsent,
   setContactConsent,
 } from "./dataverse.server"
+import type { ProactiveDeliveryQuery } from "./dataverse.server"
+import {
+  deliveryTasks,
+  markDeliveryTaskCancelled,
+  refreshDeliveryTask,
+  trackDeliveryTask,
+  untrackDeliveryTask,
+} from "./delivery-tasks.server"
 import {
   asEventList,
   eventData,
@@ -59,7 +80,9 @@ import {
   scenarioForNameOrNumber,
   updateScenarios,
 } from "./scenarios.server"
+import { HttpError } from "./security.server"
 import { callEvent, simulatorState, utcNow } from "./state.server"
+import type { ToneKind } from "./tone.server"
 
 /** Max simulator events surfaced per timeline. */
 const maxTimelineEvents = 12
@@ -90,7 +113,34 @@ export function setupStatus(): SetupStatus {
   }
 }
 
+/**
+ * A call whose next callback never arrives (an answer that never connects, a
+ * play that never completes) would otherwise stay "active" forever. The sweep
+ * runs on status reads instead of a timer so it needs no lifecycle management.
+ */
+const stalledCallTimeoutMs = 180_000
+
+function failStalledCalls(): void {
+  for (const call of simulatorState.stalledCalls(stalledCallTimeoutMs)) {
+    call.state = "failed"
+    call.error =
+      call.error ??
+      `No ACS callback advanced this call for ${Math.round(stalledCallTimeoutMs / 1000)}s.`
+    call.current_action = "abandoned by watchdog"
+    simulatorState.upsertCall(call)
+    simulatorState.addEvent(
+      eventFromCall(
+        "Simulator.CallStalled",
+        "Call was marked failed because no further ACS callback arrived.",
+        call,
+        call.error
+      )
+    )
+  }
+}
+
 export function appStatus(): AppStatus {
+  failStalledCalls()
   const settings = getSettings()
   const problem = callbackUrlProblem(settings)
   const activeCalls = simulatorState.activeCalls()
@@ -112,33 +162,8 @@ export function appStatus(): AppStatus {
     },
     active_call_count: activeCalls.length,
     active_calls: activeCalls,
-    delivery_timelines: [],
-    delivery_error: null,
     recent_events: simulatorState.recentEvents(),
     recent_errors: simulatorState.recentErrors(),
-  }
-}
-
-export async function monitorStatus(): Promise<AppStatus> {
-  const status = appStatus()
-
-  try {
-    const deliveries = await listRecentProactiveDeliveries()
-    return {
-      ...status,
-      delivery_timelines: buildDeliveryTimelines(
-        deliveries,
-        simulatorState.recentCalls(),
-        simulatorState.recentEvents()
-      ),
-      delivery_error: null,
-    }
-  } catch (error) {
-    return {
-      ...status,
-      delivery_timelines: [],
-      delivery_error: errorMessage(error),
-    }
   }
 }
 
@@ -152,12 +177,46 @@ export async function proactiveEngagementConfigs(): Promise<
   return listProactiveEngagementConfigs()
 }
 
-export async function proactiveDeliveries(): Promise<ProactiveDelivery[]> {
-  return listRecentProactiveDeliveries(50)
+/**
+ * Single source for the delivery table and the timeline. The monitor used to
+ * poll deliveries from here and again from /api/status, doubling the Dataverse
+ * load for identical rows.
+ */
+export async function proactiveDeliveries(
+  query: ProactiveDeliveryQuery = {}
+): Promise<ProactiveDeliveriesPayload> {
+  try {
+    const deliveries = await listRecentProactiveDeliveries({
+      top: 50,
+      ...query,
+    })
+    return {
+      deliveries,
+      timelines: buildDeliveryTimelines(
+        deliveries,
+        simulatorState.recentCalls(),
+        simulatorState.recentEvents()
+      ),
+      error: null,
+    }
+  } catch (error) {
+    return { deliveries: [], timelines: [], error: errorMessage(error) }
+  }
 }
 
 export async function deleteProactiveDeliveries(): Promise<DeleteProactiveDeliveriesResult> {
   return deleteRecentProactiveDeliveries()
+}
+
+/**
+ * True once CCaaS_CreateProactiveDelivery has answered anything other than
+ * "not found". Older environments only expose the first-generation action, and
+ * probing once per process avoids a failed call per contact.
+ */
+let createProactiveDeliverySupported: boolean | null = null
+
+export function resetProactiveApiProbe(): void {
+  createProactiveDeliverySupported = null
 }
 
 export async function startProactiveExperiment(
@@ -176,12 +235,17 @@ export async function startProactiveExperiment(
   const selectedContacts = (await listContacts()).filter((contact) =>
     selectedIds.has(contact.contactid)
   )
+  // Sent as RequestId so the whole run can be found back in Dataverse.
+  const requestId = randomUUID()
   const result: StartProactiveExperimentResult = {
     requested: input.contactIds.length,
     created: [],
     failed: [],
+    requestId,
+    taskTrackingAvailable: false,
   }
 
+  // One request per contact keeps dial-mode pacing observable per customer.
   for (const contact of selectedContacts) {
     if (!contact.telephone1) {
       result.failed.push({
@@ -189,27 +253,35 @@ export async function startProactiveExperiment(
         fullname: contact.fullname,
         telephone1: contact.telephone1,
         deliveryId: null,
+        deliveryTaskId: null,
         error: "Contact does not have telephone1.",
       })
       continue
     }
 
     try {
-      const response = await createProactiveVoiceDelivery({
+      const created = await createDeliveryForContact({
         configId: input.configId,
-        contactId: contact.contactid,
-        phoneNumber: contact.telephone1,
-        inputAttributes: {
-          source: "call-simulator",
-          fullName: contact.fullname,
-        },
+        contact,
+        requestId,
       })
+
+      if (created.deliveryTaskId) {
+        result.taskTrackingAvailable = true
+        trackDeliveryTask({
+          deliveryTaskId: created.deliveryTaskId,
+          requestId,
+          configId: input.configId,
+          contactIds: [contact.contactid],
+        })
+      }
 
       result.created.push({
         contactid: contact.contactid,
         fullname: contact.fullname,
         telephone1: contact.telephone1,
-        deliveryId: response.DeliveryId ?? null,
+        deliveryId: created.deliveryId,
+        deliveryTaskId: created.deliveryTaskId,
         error: null,
       })
     } catch (error) {
@@ -218,6 +290,7 @@ export async function startProactiveExperiment(
         fullname: contact.fullname,
         telephone1: contact.telephone1,
         deliveryId: null,
+        deliveryTaskId: null,
         error: errorMessage(error),
       })
     }
@@ -232,11 +305,164 @@ export async function startProactiveExperiment(
       fullname: "Unknown contact",
       telephone1: null,
       deliveryId: null,
+      deliveryTaskId: null,
       error: "Contact was not found.",
     })
   }
 
   return result
+}
+
+async function createDeliveryForContact({
+  configId,
+  contact,
+  requestId,
+}: {
+  configId: string
+  contact: Contact
+  requestId: string
+}): Promise<{ deliveryId: string | null; deliveryTaskId: string | null }> {
+  const phoneNumber = contact.telephone1 as string
+  const inputAttributes = {
+    source: "call-simulator",
+    fullName: contact.fullname,
+    simulatorRequestId: requestId,
+  }
+
+  if (createProactiveDeliverySupported !== false) {
+    try {
+      const response = await createProactiveDelivery({
+        configId,
+        requestId,
+        contacts: [
+          {
+            uniqueIdentifier: contact.contactid,
+            ...splitFullName(contact.fullname),
+            // telephone1 is the business phone, but the action requires a
+            // mobile number, so the same number serves both slots.
+            mobilePhoneNumber: phoneNumber,
+            businessPhoneNumber: phoneNumber,
+            city: contact.address1_city ?? undefined,
+            country: contact.address1_country ?? undefined,
+            addressline: contact.address1_line1 ?? undefined,
+            postalcode: contact.address1_postalcode ?? undefined,
+            inputAttributes,
+          },
+        ],
+      })
+      createProactiveDeliverySupported = true
+      return {
+        deliveryId: response.DeliveryId ?? null,
+        deliveryTaskId: response.DeliveryTaskId ?? null,
+      }
+    } catch (error) {
+      if (!isMissingActionError(error)) throw error
+      createProactiveDeliverySupported = false
+      simulatorState.addEvent(
+        callEvent({
+          event_type: "Ccaas.CreateProactiveDelivery.Unavailable",
+          message:
+            "CCaaS_CreateProactiveDelivery is not available; falling back to CCaaS_CreateProactiveVoiceDelivery. Delivery task tracking is disabled.",
+          server_call_id: null,
+          call_connection_id: null,
+          correlation_id: null,
+          operation_context: null,
+          scenario_name: null,
+          to_number: phoneNumber,
+          error: errorMessage(error),
+        })
+      )
+    }
+  }
+
+  const legacy = await createProactiveVoiceDelivery({
+    configId,
+    contactId: contact.contactid,
+    phoneNumber,
+    inputAttributes,
+  })
+  return { deliveryId: legacy.DeliveryId ?? null, deliveryTaskId: null }
+}
+
+function isMissingActionError(error: unknown): boolean {
+  return error instanceof DataverseHttpError && error.status === 404
+}
+
+function splitFullName(fullname: string): {
+  firstName: string
+  lastName: string
+} {
+  const parts = fullname.trim().split(/\s+/).filter(Boolean)
+  if (!parts.length) return { firstName: "Simulated", lastName: "Customer" }
+  if (parts.length === 1) return { firstName: parts[0], lastName: parts[0] }
+  return {
+    firstName: parts.slice(0, -1).join(" "),
+    lastName: parts[parts.length - 1],
+  }
+}
+
+export async function trackedDeliveryTasks(): Promise<TrackedDeliveryTask[]> {
+  return deliveryTasks()
+}
+
+export async function trackDeliveryTaskById(
+  payload: unknown
+): Promise<TrackedDeliveryTask | null> {
+  const input =
+    payload && typeof payload === "object"
+      ? (payload as Record<string, unknown>)
+      : {}
+  const deliveryTaskId =
+    typeof input.deliveryTaskId === "string" ? input.deliveryTaskId : ""
+
+  if (!deliveryTaskId.trim()) {
+    throw new HttpError(400, "A delivery task id is required.")
+  }
+
+  const guid = trackDeliveryTask({
+    deliveryTaskId,
+    configId: typeof input.configId === "string" ? input.configId : null,
+  })
+  return refreshDeliveryTask(guid)
+}
+
+export async function cancelTrackedDeliveryTask(
+  deliveryTaskId: string
+): Promise<CancelDeliveryTaskResult> {
+  await cancelDeliveryTask(deliveryTaskId)
+  markDeliveryTaskCancelled(deliveryTaskId)
+  return { deliveryTaskId, cancelled: true }
+}
+
+export function untrackTask(deliveryTaskId: string): boolean {
+  return untrackDeliveryTask(deliveryTaskId)
+}
+
+export async function runProactiveOperation(
+  payload: unknown
+): Promise<DeliveryTaskOperationResult> {
+  const input =
+    payload && typeof payload === "object"
+      ? (payload as Record<string, unknown>)
+      : {}
+  const operation = input.operation
+  if (
+    operation !== "Suspend" &&
+    operation !== "Resume" &&
+    operation !== "Cancel"
+  ) {
+    throw new HttpError(
+      400,
+      "Operation must be one of Suspend, Resume or Cancel."
+    )
+  }
+
+  const configId = typeof input.configId === "string" ? input.configId : null
+  const deliveryId =
+    typeof input.deliveryId === "string" ? input.deliveryId : null
+
+  await createOperation({ operation, configId, deliveryId })
+  return { operation, configId, deliveryId, accepted: true }
 }
 
 function startProactiveExperimentInput(payload: unknown): {
@@ -319,6 +545,7 @@ export async function handleIncomingCallPayload(
         message: "Event Grid subscription validation was answered.",
         server_call_id: null,
         call_connection_id: null,
+        correlation_id: null,
         operation_context: null,
         scenario_name: null,
         to_number: null,
@@ -363,6 +590,10 @@ async function handleIncomingCallEvent(
       : null
   const serverCallId =
     typeof data.serverCallId === "string" ? data.serverCallId : null
+  // msdyn_call_id on the proactive delivery is documented as this value, so it
+  // is the strongest available join between a delivery and this attempt.
+  const correlationId =
+    typeof data.correlationId === "string" ? data.correlationId : null
   const fromNumber = extractPhone(data.from)
   const toNumber = extractPhone(data.to)
   const contact = await contactByPhoneNumber(toNumber)
@@ -378,10 +609,12 @@ async function handleIncomingCallEvent(
   const call: ActiveCall = {
     server_call_id: serverCallId,
     call_connection_id: null,
+    correlation_id: correlationId,
     operation_context: operationContext,
     from_number: fromNumber,
     to_number: toNumber,
     scenario_name: scenario.name,
+    reachability: reachabilityStatus,
     state: "incoming",
     current_action: "incoming call received",
     incoming_call_time: incomingCallTime,
@@ -399,9 +632,10 @@ async function handleIncomingCallEvent(
   simulatorState.addEvent(
     callEvent({
       event_type: "IncomingCall",
-      message: `Incoming call routed to scenario '${scenario.name}'.`,
+      message: `Incoming call routed to scenario '${scenario.name}' with behavior '${reachabilityStatus}'.`,
       server_call_id: serverCallId,
       call_connection_id: null,
+      correlation_id: correlationId,
       operation_context: operationContext,
       scenario_name: scenario.name,
       to_number: toNumber,
@@ -420,6 +654,13 @@ async function handleIncomingCallEvent(
 
   if (reachabilityStatus === "disabled") {
     rejectCallByStatus(incomingCallContext, call, "disabled")
+    return
+  }
+
+  // Declining the invite is what produces SIP 603, which Dynamics 365 maps to
+  // NoAnswer. Letting the call ring out instead yields CallFailed.
+  if (reachabilityStatus === "decline") {
+    rejectCallByStatus(incomingCallContext, call, "decline")
     return
   }
 
@@ -497,10 +738,22 @@ function scenarioForIncomingCall(
     : scenarioByTargetNumber(toNumber)
 }
 
+type RejectStatus = "busy" | "disabled" | "decline"
+
+/** ACS reject reason and resulting call state for each rejecting behavior. */
+const rejectBehaviors: Record<
+  RejectStatus,
+  { reason: "busy" | "forbidden" | "none"; state: CallState }
+> = {
+  busy: { reason: "busy", state: "busy" },
+  disabled: { reason: "forbidden", state: "disabled" },
+  decline: { reason: "none", state: "declined" },
+}
+
 function rejectCallByStatus(
   incomingCallContext: string | null,
   call: ActiveCall,
-  status: "busy" | "disabled"
+  status: RejectStatus
 ): void {
   if (!incomingCallContext) {
     call.state = "failed"
@@ -517,14 +770,14 @@ function rejectCallByStatus(
     return
   }
 
-  call.state = status
+  const behavior = rejectBehaviors[status]
+  call.state = behavior.state
   call.result = status
-  call.current_action =
-    status === "busy" ? "rejectCall busy" : "rejectCall forbidden"
+  call.current_action = `rejectCall ${behavior.reason}`
   simulatorState.upsertCall(call)
   void rejectCallWithReason(
     incomingCallContext,
-    status === "busy" ? "busy" : "forbidden",
+    behavior.reason,
     call.operation_context
   )
 }
@@ -541,9 +794,15 @@ function leaveCallUnanswered(
   simulatorState.addEvent(eventFromCall(eventTypeValue, message, call))
 }
 
+const rejectEventNames: Record<"busy" | "forbidden" | "none", string> = {
+  busy: "Reject.Busy",
+  forbidden: "Reject.Forbidden",
+  none: "Reject.None",
+}
+
 async function rejectCallWithReason(
   incomingCallContext: string,
-  reason: "busy" | "forbidden",
+  reason: "busy" | "forbidden" | "none",
   operationContext: string
 ): Promise<void> {
   const call = simulatorState.findCall({ operationContext })
@@ -553,10 +812,8 @@ async function rejectCallWithReason(
     await rejectIncomingCall(incomingCallContext, reason, operationContext)
     simulatorState.addEvent(
       eventFromCall(
-        reason === "busy" ? "Reject.Busy" : "Reject.Forbidden",
-        reason === "busy"
-          ? "rejectCall was invoked with Busy."
-          : "rejectCall was invoked with Forbidden.",
+        rejectEventNames[reason],
+        `rejectCall was invoked with reason '${reason}'.`,
         call
       )
     )
@@ -610,32 +867,71 @@ async function answerAfterDelay(
   }
 }
 
+/** Callbacks that mean the operation failed and the call needs unwinding. */
+const failureCallbackTypes = new Set([
+  "AnswerFailed",
+  "PlayFailed",
+  "RecognizeFailed",
+  "CreateCallFailed",
+  "HoldFailed",
+  "SendDtmfTonesFailed",
+])
+
 function handleCallbackEvent(event: Record<string, unknown>): void {
   const data = eventData(event)
   const callbackType = eventType(event).split(".").at(-1) || "Callback"
   const callConnectionId = stringOrNull(data.callConnectionId)
   const serverCallId = stringOrNull(data.serverCallId)
+  const correlationId = stringOrNull(data.correlationId)
   const operationContext = stringOrNull(data.operationContext)
   const call = simulatorState.findCall({
     operationContext,
     callConnectionId,
     serverCallId,
+    correlationId,
   })
 
   if (callConnectionId && call) call.call_connection_id = callConnectionId
+  // The IncomingCall event carries the correlationId, but back-fill from the
+  // callbacks too in case the Event Grid payload omitted it.
+  if (correlationId && call && !call.correlation_id) {
+    call.correlation_id = correlationId
+    simulatorState.upsertCall(call)
+  }
+
+  // resultInformation can report a failure on any callback type, so it is read
+  // before the per-type branches rather than only in the generic fallback.
+  const error = callbackError(data)
+
+  if (call && failureCallbackTypes.has(callbackType)) {
+    call.state = "failed"
+    call.error = error ?? `${callbackType} was reported by ACS.`
+    call.current_action = `${callbackType} received`
+    simulatorState.upsertCall(call)
+    simulatorState.addEvent(
+      eventFromCall(
+        callbackType,
+        `${callbackType} received; the call is being torn down.`,
+        call,
+        call.error
+      )
+    )
+    // Without this the call would sit in playing/answering forever.
+    if (call.call_connection_id)
+      void hangupAfterDelay(call.operation_context, 0)
+    return
+  }
 
   if (callbackType === "CallConnected" && call) {
     call.state = "connected"
     call.call_connected_time = utcNow()
     call.current_action = "call connected"
+    call.error = error
     simulatorState.upsertCall(call)
     simulatorState.addEvent(
-      eventFromCall("CallConnected", "Call connected.", call)
+      eventFromCall("CallConnected", "Call connected.", call, error)
     )
-    void playForCall(
-      call.operation_context,
-      scenarioForNameOrNumber(call.scenario_name, call.to_number)
-    )
+    void performConnectedBehavior(call.operation_context)
     return
   }
 
@@ -644,9 +940,10 @@ function handleCallbackEvent(event: Record<string, unknown>): void {
     call.play_completed_time = utcNow()
     call.current_action = "play completed"
     call.result = "played"
+    call.error = error
     simulatorState.upsertCall(call)
     simulatorState.addEvent(
-      eventFromCall("PlayCompleted", "TTS play completed.", call)
+      eventFromCall("PlayCompleted", "TTS play completed.", call, error)
     )
     const scenario = scenarioForNameOrNumber(call.scenario_name, call.to_number)
     if (scenario.hangupAfterSeconds !== null) {
@@ -657,7 +954,7 @@ function handleCallbackEvent(event: Record<string, unknown>): void {
 
   if (callbackType === "RecognizeCompleted" && call) {
     simulatorState.addEvent(
-      eventFromCall("RecognizeCompleted", "Recognize completed.", call)
+      eventFromCall("RecognizeCompleted", "Recognize completed.", call, error)
     )
     return
   }
@@ -667,20 +964,21 @@ function handleCallbackEvent(event: Record<string, unknown>): void {
     call.call_disconnected_time = utcNow()
     call.current_action = "call disconnected"
     call.result = call.result || "disconnected"
+    call.error = call.error ?? error
     simulatorState.upsertCall(call)
     simulatorState.addEvent(
-      eventFromCall("CallDisconnected", "Call disconnected.", call)
+      eventFromCall("CallDisconnected", "Call disconnected.", call, error)
     )
     return
   }
 
-  const error = callbackError(data)
   simulatorState.addEvent(
     callEvent({
       event_type: callbackType,
       message: `Callback received: ${callbackType}.`,
       server_call_id: serverCallId,
       call_connection_id: callConnectionId,
+      correlation_id: correlationId ?? call?.correlation_id ?? null,
       // Preserve operationContext when ACS provides it so the timeline can
       // group callbacks with the call attempt they belong to. Fall back to
       // the matched call's context for callbacks (e.g. ParticipantsUpdated)
@@ -694,9 +992,66 @@ function handleCallbackEvent(event: Record<string, unknown>): void {
   )
 }
 
+/**
+ * What the simulated customer does once the call is up. Most behaviors speak
+ * the scenario; the tone, silence and immediate-hangup behaviors exist to drive
+ * the NotAHandset, Undetermined and CallEnded outcomes.
+ */
+async function performConnectedBehavior(
+  operationContext: string
+): Promise<void> {
+  const call = simulatorState.findCall({ operationContext })
+  if (!call) return
+
+  const scenario = scenarioForNameOrNumber(call.scenario_name, call.to_number)
+
+  if (call.reachability === "answer_then_hangup") {
+    simulatorState.addEvent(
+      eventFromCall(
+        "Behavior.AnswerThenHangup",
+        "Answered and hanging up immediately without playback.",
+        call
+      )
+    )
+    await hangupAfterDelay(operationContext, 0)
+    return
+  }
+
+  if (call.reachability === "silent") {
+    // No playback at all: the AI agent hears dead air.
+    call.state = "waiting_after_play"
+    call.current_action = "silent on the line"
+    call.result = "silent"
+    simulatorState.upsertCall(call)
+    simulatorState.addEvent(
+      eventFromCall(
+        "Behavior.Silent",
+        "Answered and staying silent; no media is played.",
+        call
+      )
+    )
+    if (scenario.hangupAfterSeconds !== null) {
+      await hangupAfterDelay(operationContext, scenario.hangupAfterSeconds)
+    }
+    return
+  }
+
+  const tone = toneForReachability(call.reachability)
+  await playForCall(operationContext, scenario, tone && { kind: "tone", tone })
+}
+
+function toneForReachability(
+  reachability: ReachabilityStatus | null
+): ToneKind | null {
+  if (reachability === "sit_tone") return "sit"
+  if (reachability === "fax_tone") return "fax"
+  return null
+}
+
 async function playForCall(
   operationContext: string,
-  scenario: Scenario
+  scenario: Scenario,
+  override?: PlaybackOverride | null
 ): Promise<void> {
   const call = simulatorState.findCall({ operationContext })
   if (!call?.call_connection_id) return
@@ -704,11 +1059,22 @@ async function playForCall(
   try {
     call.state = "playing"
     call.play_started_time = utcNow()
-    call.current_action = "play TTS"
+    call.current_action = override ? `play ${override.tone} tone` : "play TTS"
     simulatorState.upsertCall(call)
-    await playText(call.call_connection_id, scenario, operationContext)
+    await playText(
+      call.call_connection_id,
+      scenario,
+      operationContext,
+      override ?? undefined
+    )
     simulatorState.addEvent(
-      eventFromCall("PlayStarted", "TTS play was invoked.", call)
+      eventFromCall(
+        "PlayStarted",
+        override
+          ? `${override.tone} tone play was invoked.`
+          : "TTS play was invoked.",
+        call
+      )
     )
   } catch (error) {
     call.state = "failed"
@@ -762,6 +1128,7 @@ function eventFromCall(
     message,
     server_call_id: call.server_call_id,
     call_connection_id: call.call_connection_id,
+    correlation_id: call.correlation_id,
     operation_context: call.operation_context,
     scenario_name: call.scenario_name,
     to_number: call.to_number,
@@ -808,16 +1175,16 @@ export function buildDeliveryTimelines(
 function eventsForCall(events: CallEvent[], call: ActiveCall): CallEvent[] {
   const matched = events.filter((event) => {
     if (event.operation_context === call.operation_context) return true
+    if (call.correlation_id && event.correlation_id === call.correlation_id) {
+      return true
+    }
     if (
       call.call_connection_id &&
       event.call_connection_id === call.call_connection_id
     ) {
       return true
     }
-    if (
-      call.server_call_id &&
-      event.server_call_id === call.server_call_id
-    ) {
+    if (call.server_call_id && event.server_call_id === call.server_call_id) {
       return true
     }
     return false
@@ -848,28 +1215,23 @@ function eventsForPhoneAttempt(
 
   const groups = groupEventsByContext(phoneEvents)
   if (!groups.length) {
-    return phoneEvents
-      .slice()
-      .sort(byOccurredAt)
-      .slice(-maxTimelineEvents)
+    return phoneEvents.slice().sort(byOccurredAt).slice(-maxTimelineEvents)
   }
 
   const anchor = deliveryAnchorTime(delivery)
 
   // Pick the group whose midpoint is closest to the delivery anchor; when there
   // is no usable anchor, pick the most recent (and richest) attempt.
-  const chosen = groups
-    .slice()
-    .sort((left, right) => {
-      if (anchor !== null) {
-        const leftDistance = Math.abs(groupMidpoint(left) - anchor)
-        const rightDistance = Math.abs(groupMidpoint(right) - anchor)
-        if (leftDistance !== rightDistance) return leftDistance - rightDistance
-      }
-      // Tie-break / no-anchor: richer attempt, then more recent.
-      if (left.length !== right.length) return right.length - left.length
-      return groupMidpoint(right) - groupMidpoint(left)
-    })[0]
+  const chosen = groups.slice().sort((left, right) => {
+    if (anchor !== null) {
+      const leftDistance = Math.abs(groupMidpoint(left) - anchor)
+      const rightDistance = Math.abs(groupMidpoint(right) - anchor)
+      if (leftDistance !== rightDistance) return leftDistance - rightDistance
+    }
+    // Tie-break / no-anchor: richer attempt, then more recent.
+    if (left.length !== right.length) return right.length - left.length
+    return groupMidpoint(right) - groupMidpoint(left)
+  })[0]
 
   return attachContextlessCallbacks(chosen, phoneEvents).slice(
     -maxTimelineEvents
@@ -886,7 +1248,9 @@ function groupEventsByContext(events: CallEvent[]): CallEvent[][] {
     if (group) group.push(event)
     else groups.set(key, [event])
   }
-  return Array.from(groups.values()).map((group) => group.slice().sort(byOccurredAt))
+  return Array.from(groups.values()).map((group) =>
+    group.slice().sort(byOccurredAt)
+  )
 }
 
 /**
@@ -926,6 +1290,18 @@ function deliveryCallMatch(
 ): { call: ActiveCall | null; correlation: DeliveryCorrelation } {
   const callId = delivery.call_id?.trim()
   if (callId) {
+    // msdyn_call_id is documented as the ACS correlationId, so this is the
+    // exact join when both sides see the same call. Retries to the same number
+    // are only distinguishable this way.
+    const correlationMatch = calls.find(
+      (call) =>
+        call.correlation_id &&
+        call.correlation_id.toLowerCase() === callId.toLowerCase()
+    )
+    if (correlationMatch) {
+      return { call: correlationMatch, correlation: "correlation_id" }
+    }
+
     const callIdMatch = calls.find(
       (call) =>
         call.server_call_id === callId ||
@@ -972,8 +1348,7 @@ function closestCallByTime(
   }
 
   return [...calls].sort(
-    (left, right) =>
-      callDistance(left, anchor) - callDistance(right, anchor)
+    (left, right) => callDistance(left, anchor) - callDistance(right, anchor)
   )[0]
 }
 
@@ -1028,7 +1403,6 @@ function timestamp(value: string | null): number | null {
   const parsed = Date.parse(value)
   return Number.isFinite(parsed) ? parsed : null
 }
-
 
 function callbackError(data: Record<string, unknown>): string | null {
   if (!isRecord(data.resultInformation)) return null

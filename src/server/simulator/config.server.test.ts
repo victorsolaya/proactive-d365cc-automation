@@ -148,4 +148,9 @@ const validSettings: Settings = {
   dataverseConsentPurposeName: null,
   dataverseConsentReason: "Managed from tests",
   dataverseConsentSource: 534120000,
+  dataverseRequestTimeoutMs: 20_000,
+  dataverseCacheTtlMs: 300_000,
+  deliveryTaskPollMs: 5_000,
+  deliveryTaskRetentionMs: 1_800_000,
+  callStateTtlMs: 3_600_000,
 }

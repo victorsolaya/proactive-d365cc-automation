@@ -30,5 +30,45 @@
     "new_ccsim_enabled": true,
     "new_ccsim_reachabilitystatus": "voicemail",
     "new_ccsim_scenario": "voicemail"
+  },
+  {
+    "contactid": "sample-005",
+    "fullname": "Test Customer 005",
+    "telephone1": "+491234000005",
+    "new_ccsim_enabled": true,
+    "new_ccsim_reachabilitystatus": "decline",
+    "new_ccsim_scenario": "no-answer"
+  },
+  {
+    "contactid": "sample-006",
+    "fullname": "Test Customer 006",
+    "telephone1": "+491234000006",
+    "new_ccsim_enabled": true,
+    "new_ccsim_reachabilitystatus": "silent",
+    "new_ccsim_scenario": "instant-answer"
+  },
+  {
+    "contactid": "sample-007",
+    "fullname": "Test Customer 007",
+    "telephone1": "+491234000007",
+    "new_ccsim_enabled": true,
+    "new_ccsim_reachabilitystatus": "sit_tone",
+    "new_ccsim_scenario": "instant-answer"
+  },
+  {
+    "contactid": "sample-008",
+    "fullname": "Test Customer 008",
+    "telephone1": "+491234000008",
+    "new_ccsim_enabled": true,
+    "new_ccsim_reachabilitystatus": "fax_tone",
+    "new_ccsim_scenario": "instant-answer"
+  },
+  {
+    "contactid": "sample-009",
+    "fullname": "Test Customer 009",
+    "telephone1": "+491234000009",
+    "new_ccsim_enabled": true,
+    "new_ccsim_reachabilitystatus": "answer_then_hangup",
+    "new_ccsim_scenario": "instant-answer"
   }
 ]

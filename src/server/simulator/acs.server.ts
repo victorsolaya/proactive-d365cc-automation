@@ -1,7 +1,8 @@
 import type { Scenario } from "@/features/simulator/types"
 
-import { getSettings, voicemailToneUrl } from "./config.server"
+import { getSettings, toneUrl, voicemailToneUrl } from "./config.server"
 import { callEvent, simulatorState } from "./state.server"
+import type { ToneKind } from "./tone.server"
 
 let clientCache: unknown | null = null
 const maxSsmlBreakSeconds = 20
@@ -20,6 +21,7 @@ export async function answerCall(
         message: "ACS is not configured; answerCall was skipped.",
         server_call_id: null,
         call_connection_id: null,
+        correlation_id: null,
         operation_context: operationContext,
         scenario_name: null,
         to_number: null,
@@ -52,6 +54,7 @@ export async function rejectIncomingCall(
         message: "ACS is not configured; rejectCall was skipped.",
         server_call_id: null,
         call_connection_id: null,
+        correlation_id: null,
         operation_context: operationContext,
         scenario_name: null,
         to_number: null,
@@ -64,10 +67,18 @@ export async function rejectIncomingCall(
   await client.rejectCall(incomingCallContext, { callRejectReason })
 }
 
+/**
+ * Replaces the scenario speech with a generated tone. Used by the sit_tone and
+ * fax_tone behaviors, which target a NotAHandset outcome instead of a spoken
+ * conversation.
+ */
+export type PlaybackOverride = { kind: "tone"; tone: ToneKind }
+
 export async function playText(
   callConnectionId: string,
   scenario: Scenario,
-  operationContext: string
+  operationContext: string,
+  override?: PlaybackOverride
 ): Promise<void> {
   const client = await getClient()
   if (!client) {
@@ -77,6 +88,7 @@ export async function playText(
         message: "ACS is not configured; playToAll was skipped.",
         server_call_id: null,
         call_connection_id: callConnectionId,
+        correlation_id: null,
         operation_context: operationContext,
         scenario_name: scenario.name,
         to_number: null,
@@ -88,7 +100,7 @@ export async function playText(
 
   const settings = getSettings()
   const media = client.getCallConnection(callConnectionId).getCallMedia()
-  await media.playToAll([playSourceForScenario(scenario, settings)], {
+  await media.playToAll([playSourceForScenario(scenario, settings, override)], {
     operationContext,
   })
 }
@@ -102,6 +114,7 @@ export async function hangUp(callConnectionId: string): Promise<void> {
         message: "ACS is not configured; hangUp was skipped.",
         server_call_id: null,
         call_connection_id: callConnectionId,
+        correlation_id: null,
         operation_context: null,
         scenario_name: null,
         to_number: null,
@@ -156,8 +169,23 @@ type PlaySource = {
 
 function playSourceForScenario(
   scenario: Scenario,
-  settings: ReturnType<typeof getSettings>
+  settings: ReturnType<typeof getSettings>,
+  override?: PlaybackOverride
 ): PlaySource {
+  if (override?.kind === "tone") {
+    // Tone only, no voice: a spoken greeting would defeat the tone detection
+    // this behavior is meant to trigger.
+    return {
+      kind: "ssmlSource",
+      ssmlText:
+        `<speak version="1.0" xml:lang="${escapeXmlAttribute(
+          scenario.locale || settings.defaultLocale
+        )}">` +
+        `<audio src="${escapeXmlAttribute(toneUrl(override.tone, settings))}"/>` +
+        `</speak>`,
+    }
+  }
+
   const ssmlText = ssmlForScenario(scenario, settings)
   if (scenario.name === "voicemail") {
     return {

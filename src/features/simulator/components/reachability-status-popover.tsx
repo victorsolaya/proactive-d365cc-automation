@@ -142,18 +142,32 @@ function statusLabel(value: ReachabilityStatus): string {
   return value.replaceAll("_", " ")
 }
 
+/**
+ * Descriptions state the expected Dynamics 365 outcome, since choosing a
+ * behavior is really choosing which outcome the test should produce.
+ */
 function statusDescription(value: ReachabilityStatus): string {
   switch (value) {
     case "reachable":
-      return "Calls are answered normally."
+      return "Answers and speaks the scenario. Expect LiveAnswer."
     case "busy":
-      return "Caller reaches a busy state."
+      return "Rejects as busy. Expect Busy (SIP 486)."
     case "no_answer":
-      return "Incoming calls are left unanswered."
+      return "Rings unanswered until it times out. Expect CallFailed (408/480), not NoAnswer."
+    case "decline":
+      return "Declines the invite. Expect NoAnswer (SIP 603)."
     case "voicemail":
-      return "Caller hears the voicemail scenario."
+      return "Answers with a greeting and a beep. Expect AnsweringMachine."
+    case "silent":
+      return "Answers and stays silent. Expect Undetermined."
+    case "sit_tone":
+      return "Answers and plays a Special Information Tone. Expect NotAHandset."
+    case "fax_tone":
+      return "Answers and plays a fax tone. Expect NotAHandset."
+    case "answer_then_hangup":
+      return "Answers and hangs up at once. Expect CallEnded."
     case "disabled":
-      return "Simulator will ignore this contact."
+      return "Rejects as forbidden (SIP 403), which the outcome table does not document."
     case "unknown":
       return "No explicit behavior is set yet."
   }
